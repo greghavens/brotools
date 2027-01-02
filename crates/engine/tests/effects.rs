@@ -627,6 +627,44 @@ fn tools_do_exactly_what_they_say() -> Result<()> {
 }
 
 #[test]
+fn manual_click_uses_independent_straight_dotted_and_triplet_patterns() -> Result<()> {
+    let source = vec![0.; 100_000];
+    let mut settings = vec![("accent_sound", 4.), ("beat_sound", 2.)];
+    let heard = |values: &[(&str, f32)]| Bench::new(&source, with("click", values));
+    let reference = heard(&settings)?.play(source.len(), 256)?;
+    let accent = &reference[..128];
+    let beat = &reference[24_000..24_128];
+    assert_ne!(accent, beat);
+    assert!(accent[0][0] > 0.4 && beat[0][0].abs() > 0.01);
+    settings.extend([
+        ("meter", 0.),
+        ("accent_note", 2.),
+        ("accent_feel", 1.),
+        ("beat_note", 3.),
+        ("beat_feel", 2.),
+    ]);
+    let manual = heard(&settings)?;
+    let out = manual.play(source.len(), 77)?;
+    assert_eq!(out, manual.play(source.len(), 512)?);
+    // Dotted quarters at 36,000 and eighth-note triplets at 8,000.
+    // Only the accent sounds at the shared positions of 0 and 72,000.
+    for n in (0..96_000).step_by(8_000).chain([36_000]) {
+        let sample = if n % 36_000 == 0 { accent } else { beat };
+        assert_eq!(&out[n..n + 128], sample, "frame {n}");
+    }
+    settings[3].1 = 1.;
+    settings[4].1 = 0.;
+    settings[6].1 = 0.;
+    let straight = heard(&settings)?.play(source.len(), 113)?;
+    for n in (0..96_001).step_by(12_000) {
+        assert_eq!(
+            &straight[n..n + 128],
+            if n % 48_000 == 0 { accent } else { beat }
+        );
+    }
+    Ok(())
+}
+#[test]
 fn clicks_land_on_beats_and_accent_bars() -> Result<()> {
     let mut bench = Bench::notes(RATE, &[(0, 480 * 8, 60, 1)], &[Insert::new("click")])?;
     let hits = |out: &[Frame]| {

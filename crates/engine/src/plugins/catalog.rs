@@ -1561,6 +1561,14 @@ pub static CATALOG: &[Spec] = &[
             ),
             knob("accent_pitch", "Accent pitch", -12., 12., 5., "st"),
             knob("output", "Output", -48., 12., 0., "dB"),
+            Param {
+                structural: true,
+                ..switch("meter", "Follow meter", true)
+            },
+            pick("accent_note", "Accent note", NOTES, 0.),
+            pick("accent_feel", "Accent value", FEELS, 0.),
+            pick("beat_note", "Beat note", NOTES, 2.),
+            pick("beat_feel", "Beat value", FEELS, 0.),
         ],
         replaces: &[("Digi", "clik")],
         names: &["Click II", "Click", "TL Metro"],
