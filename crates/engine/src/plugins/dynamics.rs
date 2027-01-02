@@ -15,6 +15,8 @@ pub(super) struct Key {
     cuts: [[Cut; 2]; 2],
     on: [bool; 2],
     pub listen: bool,
+    average: f64,
+    mean: f64,
     /// The same filters for other pairs of channels that count as well.
     more: Vec<[Cut; 2]>,
 }
@@ -25,6 +27,8 @@ impl Key {
             cuts: Default::default(),
             on: [false; 2],
             listen: false,
+            average: 0.,
+            mean: 0.,
             more: vec![],
         }
     }
@@ -53,7 +57,13 @@ impl Key {
     /// this much first.
     pub fn level(&mut self, side: Frame, beside: Option<Rest<'_>>, i: usize, turn: f64) -> f64 {
         let Some(beside) = beside else {
-            return peak(side);
+            let level = peak(side);
+            if self.average > 0. {
+                self.mean = settle(self.mean + self.average * (level - self.mean));
+                return self.mean;
+            }
+            self.mean = level;
+            return level;
         };
         let others = self.more.iter_mut().zip(beside.at(i));
         others.fold(peak(side), |most, (cuts, x)| {
@@ -76,6 +86,7 @@ impl Key {
         out
     }
     pub fn reset(&mut self) {
+        self.mean = 0.;
         let all = self.cuts.iter_mut().chain(&mut self.more);
         all.flatten().for_each(Cut::reset);
     }
@@ -468,6 +479,11 @@ impl Process for DeEsser {
 
 /// Trim, expander, compressor, filters and EQ in one insert.
 pub struct Strip {
+    source: u8,
+    side: Key,
+    focus: [Section; 2],
+    filter: bool,
+    band: bool,
     input: Trim,
     eq: Seven,
     gate: Gate,
@@ -480,6 +496,11 @@ pub struct Strip {
 impl Strip {
     pub fn new(rate: f64) -> Self {
         Self {
+            source: 0,
+            side: Key::new(rate),
+            focus: Default::default(),
+            filter: false,
+            band: false,
             input: Trim::new(),
             eq: Seven::new(rate),
             gate: Gate::new(rate, false),
@@ -503,6 +524,35 @@ impl Process for Strip {
         self.eq_first = p[3] > 0.5;
         self.on = [p[4] > 0.5, p[5] > 0.5, p[6] > 0.5];
         let (gate, comp, key) = (&p[7..14], &p[14..21], &p[21..24]);
+        self.source = p[59].round() as u8;
+        let average = p[60] > 0.5;
+        let response = if average {
+            1. - pole(0.01, self.side.rate)
+        } else {
+            0.
+        };
+        self.gate.key.average = response;
+        self.comp.key.average = response;
+        self.filter = p[61] > 0.5;
+        self.band = p[62].round() == 3.;
+        let shape = match p[62].round() as u8 {
+            0 => Shape::Low,
+            1 => Shape::High,
+            _ => Shape::Notch,
+        };
+        self.side.set(key);
+        for filter in &mut self.focus {
+            filter.design(
+                shape,
+                p[63].into(),
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.,
+                self.side.rate,
+            );
+            if !self.filter {
+                filter.reset();
+            }
+        }
         let mut g = [0.; 11];
         g[..7].copy_from_slice(gate);
         g[8..].copy_from_slice(key);
@@ -531,6 +581,44 @@ impl Process for Strip {
         if self.eq_first && self.on[0] {
             self.eq.run(audio, None);
         }
+        // Auto keeps earlier sessions' per-stage internal detector behavior.
+        // Explicit Internal taps the signal before either dynamics stage.
+        let silence = [[0.; 2]; TILE];
+        let mut signal = [[0.; 2]; TILE];
+        let mut monitor = [[0.; 2]; TILE];
+        let (mut key, mut own) = match self.source {
+            1 => (None, None),
+            2 => (Some(key.unwrap_or(&silence)), own),
+            _ => (key, own),
+        };
+        if self.filter || self.source == 1 {
+            let source = key.unwrap_or(audio);
+            signal[..audio.len()].copy_from_slice(&source[..audio.len()]);
+            let process = |filter: &mut Section, frames: &mut [Frame]| {
+                if self.filter {
+                    for f in frames {
+                        for (ch, x) in f.iter_mut().enumerate() {
+                            let sample = f64::from(*x);
+                            let y = filter.run(ch, sample);
+                            *x = narrow(if self.band { sample - y } else { y });
+                        }
+                    }
+                }
+            };
+            process(&mut self.focus[0], &mut signal[..audio.len()]);
+            key = Some(&signal);
+            if let Some(local) = own {
+                monitor[..audio.len()].copy_from_slice(&local[..audio.len()]);
+                process(&mut self.focus[1], &mut monitor[..audio.len()]);
+                own = Some(&monitor);
+            }
+        }
+        if self.side.listen && (self.filter || self.source != 0) {
+            for (i, f) in audio.iter_mut().enumerate() {
+                *f = self.side.run(key.map_or(*f, |k| k[i]), own.map(|o| o[i]))[1];
+            }
+            return 0.;
+        }
         // The stages can act at different moments, so add them frame by frame.
         let mut both = [0f64; TILE];
         if self.on[1] {
@@ -549,11 +637,27 @@ impl Process for Strip {
         most
     }
     fn reset(&mut self) {
+        self.side.reset();
+        self.focus.iter_mut().for_each(Section::reset);
         self.eq.reset();
         self.gate.reset();
         self.comp.reset();
     }
     fn tail(&self) -> f64 {
+        if self.side.listen && (self.filter || self.source != 0) {
+            let focus = if self.filter {
+                self.focus[0].ring() / self.side.rate
+            } else {
+                0.
+            };
+            return self.side.tail()
+                + focus
+                + if self.eq_first && self.on[0] {
+                    self.eq.tail()
+                } else {
+                    0.
+                };
+        }
         let stages: [&dyn Process; 3] = [&self.eq, &self.gate, &self.comp];
         let active = stages.into_iter().zip(self.on);
         active.filter(|s| s.1).map(|s| s.0.tail()).sum()

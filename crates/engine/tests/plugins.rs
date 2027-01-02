@@ -336,6 +336,94 @@ fn parallel_paths_stay_aligned_and_bounces_start_on_time() -> Result<()> {
 }
 
 #[test]
+fn strip_selects_and_filters_its_detector_input() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let files = vec![
+        ("Bass", sine(100., 0.5).collect()),
+        ("Key", sine(1000., 0.1).collect()),
+    ];
+    let (path, mut doc) = session(dir.path(), files)?;
+    doc.tracks[1].gain = 0.;
+    let mut listen = |source, shape: Option<f32>, routed| -> Result<f32> {
+        let mut insert = with(
+            "strip",
+            &[
+                ("key_listen", 1.),
+                ("key_source", source),
+                ("focus_on", f32::from(shape.is_some())),
+                ("focus_type", shape.unwrap_or(0.)),
+            ],
+        );
+        if routed {
+            insert.key = Some("Key".into());
+        }
+        doc.tracks[0].inserts = vec![insert];
+        let out = play(&doc, &path, 16000, 177)?;
+        Ok(level(&out[8000..]))
+    };
+    near(listen(1., None, true)?, -6.02, 0.05);
+    near(listen(2., None, true)?, -20., 0.05);
+    assert!(listen(2., None, false)? < -100.);
+    near(listen(1., Some(0.), true)?, -6.02, 0.1);
+    assert!(listen(1., Some(1.), true)? < -45.);
+    assert!(listen(2., Some(2.), true)? < -90.);
+    near(listen(2., Some(3.), true)?, -20., 0.1);
+    // Below the selected 1 kHz, the notch passes and the band rejects.
+    near(listen(1., Some(2.), true)?, -6.1, 0.1);
+    assert!(listen(1., Some(3.), true)? < -22.);
+    let mut key = vec![0.; 48000];
+    key[1000..1100].fill(1.);
+    let (path, mut doc) = session(dir.path(), vec![("Voice", vec![0.5; 48000]), ("Hit", key)])?;
+    doc.tracks[1].gain = 0.;
+    for (detection, loud) in [(0., false), (1., true)] {
+        let mut strip = with(
+            "strip",
+            &[
+                ("key_source", 2.),
+                ("key_detection", detection),
+                ("comp_on", 1.),
+                ("comp_threshold", -10.),
+                ("comp_ratio", 100.),
+                ("comp_attack", 0.01),
+            ],
+        );
+        strip.key = Some("Hit".into());
+        doc.tracks[0].inserts = vec![strip];
+        let out = play(&doc, &path, 1600, 111)?;
+        assert_eq!(out[1090][0] > 0.45, loud);
+    }
+    Ok(())
+}
+#[test]
+fn strip_average_reduces_both_sides_equally_in_either_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("T", vec![0.5; 9600])])?;
+    let mut rendered = |quiet: &str| {
+        let split = with("adjuster", &[("split", 1.), (quiet, -20.)]);
+        let strip = with(
+            "strip",
+            &[
+                ("key_source", 1.),
+                ("key_detection", 1.),
+                ("comp_on", 1.),
+                ("comp_threshold", -20.),
+                ("comp_ratio", 100.),
+                ("comp_attack", 0.1),
+            ],
+        );
+        doc.tracks[0].inserts = vec![split, strip];
+        play(&doc, &path, 9600, 83)
+    };
+    let right = rendered("r_gain")?;
+    let left = rendered("gain")?;
+    near(right[9500][0], 0.1, 0.003);
+    for (r, l) in right.iter().zip(left) {
+        assert_eq!(*r, [l[1], l[0]]);
+        near(r[1], 0.1 * r[0], 1e-6);
+    }
+    Ok(())
+}
+#[test]
 fn key_input_drives_the_detector() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let kick = sine(60., 1.)
