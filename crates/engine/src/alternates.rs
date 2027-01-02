@@ -95,14 +95,6 @@ impl Session {
                 "choose one ungrouped audio clip on the main playlist without Elastic Audio".into(),
             );
         }
-        if lane
-            .clips
-            .iter()
-            .enumerate()
-            .any(|(i, c)| i != at.1 && guide.crossfades(c))
-        {
-            return Err("remove the crossfade before replacing this clip".into());
-        }
         let family = self.playlists(at.0);
         let original = guide.row();
         let mut out = vec![];
@@ -176,6 +168,26 @@ impl Alternate<'_> {
             return Err("the longer take would overlap another clip".into());
         }
         let mut next = self.clip.clone();
+        if self
+            .lane
+            .clips
+            .iter()
+            .any(|c| !std::ptr::eq(c, self.guide) && self.guide.crossfades(c))
+        {
+            if next.frames != self.guide.frames {
+                return Err("choose an equal-length take to preserve the crossfade".into());
+            }
+            let mut fades = self.guide.fades.ok_or("missing crossfade")?;
+            let rebase = |at: u64| {
+                at.checked_sub(self.guide.offset)
+                    .filter(|&n| n <= next.frames)
+                    .and_then(|n| next.offset.checked_add(n))
+                    .ok_or("the crossfade extends beyond the selected clip")
+            };
+            fades.first = rebase(fades.first)?;
+            fades.end = rebase(fades.end)?;
+            next.fades = Some(fades);
+        }
         next.start = self.guide.start;
         next.muted = self.guide.muted;
         next.props.layer = self.guide.props.layer;
