@@ -1417,7 +1417,7 @@ impl Freezer {
             if self.edit {
                 *stereo = false;
             } else {
-                ui.checkbox(stereo, "Commit stereo output").on_hover_text("Print the Down Mixer output, including an optional final Bro Verb, as one stereo track. Leave unchecked for one track per surround pair.");
+                ui.checkbox(stereo, "Commit stereo output").on_hover_text("Print the Down Mixer output, including any supported stereo effects after it, as one stereo track. Leave unchecked for one track per surround pair.");
             }
         }
         ui.checkbox(&mut options.consolidate, "Consolidate Clips");
@@ -1461,7 +1461,7 @@ impl Freezer {
             .filter_map(|&i| doc?.tracks.get(i))
             .any(|t| t.routing.wide.is_some())
         {
-            ui.label("Surround buses print the stereo output of a final active Down Mixer, optionally followed by Bro Verb. Unfreeze first and remove Down Mixer bypass automation. Use Bounce Mix for all channels.");
+            ui.label("Surround buses print the stereo output of an active Down Mixer last or directly before a stereo chain starting with a stereo-only effect such as Bro Width. Unfreeze first and remove Down Mixer bypass automation. Use Bounce Mix for all channels.");
         }
         egui::Grid::new("track bounce")
             .num_columns(2)
