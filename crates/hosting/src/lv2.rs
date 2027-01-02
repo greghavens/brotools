@@ -638,12 +638,12 @@ fn preset_sheet(facts: &Facts, uri: &str) -> Option<(Vec<Term>, std::sync::Arc<s
         }
         sheet = Some(name);
     }
-    let name = sheet?;
-    (direct(name, 255, 1)
+    let name = sheet?.clone();
+    (direct(&name, 255, 1)
         && name.ends_with(".ttl")
-        && &**name != ".ttl"
+        && &*name != ".ttl"
         && !name.eq_ignore_ascii_case("manifest.ttl"))
-    .then(|| (presets, name.clone()))
+    .then_some((presets, name))
 }
 
 fn declares(facts: &Facts, uri: &str, key: &str, path: &str) -> bool {
