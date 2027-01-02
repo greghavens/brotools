@@ -266,7 +266,7 @@ pub fn read(folder: &Path) -> Result<Vec<Plugin>> {
     let known = known.filter_map(|p| plugin(&own, p, &mut room));
     Ok(known.collect())
 }
-/// A portable state property with its key, atom type, flags and payload.
+/// A state property with its key, atom type, flags and payload.
 pub type Property = (String, String, u32, Vec<u8>);
 
 fn scalar(value: &Term) -> Option<(&'static str, Vec<u8>)> {
@@ -317,7 +317,82 @@ fn scalar(value: &Term) -> Option<(&'static str, Vec<u8>)> {
     })
 }
 
-fn properties(facts: &Facts, node: &Term) -> Option<Vec<Property>> {
+// Check both the declaring document and asset. No links even if the link
+// target happens to be in the bundle today. LV2 receives a filename so the
+// installed bundle must still remain stable while loading the preset.
+#[cfg(unix)]
+fn regular(folder: &Path, path: &Path) -> Option<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut dir = open(folder, flags, Mode::empty()).ok()?;
+    for part in path.parent()?.components() {
+        dir = openat(&dir, part.as_os_str(), flags, Mode::empty()).ok()?;
+    }
+    let info = statat(&dir, path.file_name()?, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    (FileType::from_raw_mode(info.st_mode) == FileType::RegularFile).then_some(())
+}
+#[cfg(not(unix))]
+fn regular(folder: &Path, path: &Path) -> Option<()> {
+    let mut at = folder.to_owned();
+    let mut files = std::iter::once(std::ffi::OsStr::new(""))
+        .chain(path.iter())
+        .peekable();
+    while let Some(next) = files.next() {
+        if !next.is_empty() {
+            at.push(next);
+        }
+        let meta = at.symlink_metadata().ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const REPARSE_POINT: u32 = 0x400;
+            if meta.file_attributes() & REPARSE_POINT != 0 {
+                return None;
+            }
+        }
+        let matches = if files.peek().is_none() {
+            meta.is_file()
+        } else {
+            meta.is_dir()
+        };
+        if meta.is_symlink() || !matches {
+            return None;
+        }
+    }
+    Some(())
+}
+fn local_file(folder: &Path, document: &str, value: &str) -> Option<Vec<u8>> {
+    let direct = |text: &str| {
+        text.len() <= 4096
+            && text.split('/').count() <= 32
+            && !text.contains([':', '\\', '?', '#', '%'])
+            && !text.chars().any(char::is_control)
+            && text.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    };
+    if !direct(document) || !direct(value) {
+        return None;
+    }
+    let doc = Path::new(document);
+    let path = doc.parent()?.join(value);
+    regular(folder, doc)?;
+    regular(folder, &path)?;
+    let root = folder.canonicalize().ok()?;
+    let full = root.join(&path);
+    if full.canonicalize().ok()? != full {
+        return None;
+    }
+    Some(
+        std::ffi::CString::new(full.to_str()?)
+            .ok()?
+            .into_bytes_with_nul(),
+    )
+}
+fn properties(
+    facts: &Facts,
+    node: &Term,
+    folder: &Path,
+    files: &mut usize,
+) -> Option<Vec<Property>> {
     let Term::Blank(_) = node else { return None };
     let fields = facts.properties(node);
     if fields.is_empty() || fields.len() > super::wire::KNOBS {
@@ -330,11 +405,17 @@ fn properties(facts: &Facts, node: &Term) -> Option<Vec<Property>> {
         if !seen.insert(key) {
             return None;
         }
-        let (kind, bytes) = scalar(term)?;
+        let (kind, bytes, flags) = if let Term::Text(value, Literal::LocalPath(source)) = term {
+            *files = files.checked_sub(1)?;
+            // A native absolute path is POD, never portable state.
+            ("Path", local_file(folder, source, value)?, 1)
+        } else {
+            let (kind, bytes) = scalar(term)?;
+            (kind, bytes, 3)
+        };
         let atom = format!("http://lv2plug.in/ns/ext/atom#{kind}");
         room = room.checked_sub(key.len() + atom.len() + bytes.len() + 20)?;
-        // LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE
-        all.push((key.to_string(), atom, 3, bytes));
+        all.push((key.to_string(), atom, flags, bytes));
     }
     Some(all)
 }
@@ -352,6 +433,7 @@ pub fn presets_with_state(
     encode: impl Fn(Vec<Property>) -> Option<super::presets::State>,
 ) -> Result<Vec<Preset>> {
     let mut room = super::wire::SAYS - 64;
+    let mut assets = FILES;
     const SETS: &str = "http://lv2plug.in/ns/ext/presets#";
     let plugin = read(folder)?.into_iter().find(|p| p.uri == uri);
     let ports = plugin.ok_or("the bundle has no such plug-in")?.ports;
@@ -398,7 +480,9 @@ pub fn presets_with_state(
             let state = match (states.next(), states.next()) {
                 (None, None) => None,
                 (Some(node), None) => {
-                    let Some(saved) = properties(facts, node).and_then(&encode) else {
+                    let Some(saved) =
+                        properties(facts, node, &folder, &mut assets).and_then(&encode)
+                    else {
                         continue;
                     };
                     Some(saved)
