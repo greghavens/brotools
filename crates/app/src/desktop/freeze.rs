@@ -71,6 +71,7 @@ pub(super) struct Freezer {
     commit: Commit,
     split_count: Option<usize>,
     split: bool,
+    stereo_commit: Option<bool>,
     bounce: Bounce,
     mix: Mixdown,
     listening: Option<CopyFormat>,
@@ -103,6 +104,7 @@ impl Default for Freezer {
             job: None,
             split_count: None,
             split: false,
+            stereo_commit: None,
             commit: Commit {
                 tracks: BTreeSet::new(),
                 up_to: None,
@@ -174,7 +176,7 @@ enum Dialog {
 }
 enum Operation {
     Freeze(Vec<(usize, Option<usize>)>),
-    Commit(Commit),
+    Commit { options: Commit, stereo: bool },
 }
 struct OffsetWarning {
     operation: Operation,
@@ -467,7 +469,7 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let targets = match &operation {
             Operation::Freeze(jobs) => jobs.iter().map(|j| j.0).collect(),
-            Operation::Commit(options) => self.with_sides(options.tracks.iter().copied()),
+            Operation::Commit { options, .. } => self.with_sides(options.tracks.iter().copied()),
         };
         if !targets
             .iter()
@@ -500,7 +502,7 @@ impl Studio {
         let mut proceed = false;
         let label = match warning.operation {
             Operation::Freeze(_) => "Freeze Anyway",
-            Operation::Commit(_) => "Commit Anyway",
+            Operation::Commit { .. } => "Commit Anyway",
         };
         egui::Modal::new("mixed render offsets".into()).show(ctx,|ui| {
             ui.set_width(345.);
@@ -519,7 +521,7 @@ impl Studio {
             let Some(held) = self.freezer.pending.take() else {
                 return;
             };
-            let range_changed = matches!(&held.operation, Operation::Commit(c) if c.range.is_some() && c.range!=self.time_range());
+            let range_changed = matches!(&held.operation, Operation::Commit { options: c, .. } if c.range.is_some() && c.range!=self.time_range());
             if held.path != self.path
                 || held.selection != self.chosen()
                 || self.doc.as_ref() != Some(&held.session)
@@ -544,9 +546,13 @@ impl Studio {
                     })
                 })
             }
-            Operation::Commit(options) => {
+            Operation::Commit { options, stereo } => {
                 self.render("Commit", move |doc, path, pool, reserved, watch| {
-                    doc.commit_tracks(path, pool, &options, reserved, watch)
+                    if stereo {
+                        doc.commit_stereo(path, pool, &options, reserved, watch)
+                    } else {
+                        doc.commit_tracks(path, pool, &options, reserved, watch)
+                    }
                 })
             }
         }
@@ -787,6 +793,11 @@ impl Studio {
         (commit.tracks, commit.up_to) = (tracks, up_to);
         self.freezer.split = false;
         self.freezer.split_count = self.doc.as_ref().and_then(|d| d.split_commit_count(commit));
+        self.freezer.stereo_commit = self
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.can_commit_stereo(commit))
+            .then_some(false);
         self.freezer.edit &= self.time_range().is_some();
         self.freezer.open = Some(Dialog::Commit);
     }
@@ -1095,7 +1106,10 @@ impl Studio {
             Dialog::Commit => {
                 let mut options = self.freezer.commit.clone();
                 options.range = range.filter(|_| self.freezer.edit);
-                self.check_offsets(Operation::Commit(options))
+                self.check_offsets(Operation::Commit {
+                    options,
+                    stereo: self.freezer.stereo_commit == Some(true) && !self.freezer.edit,
+                })
             }
             Dialog::Bounce => {
                 let mut options = self.freezer.bounce.clone();
@@ -1364,6 +1378,13 @@ impl Freezer {
                 .on_hover_text("Keep different input delays live across seeks and loop turns. Each delay gets its own committed track.");
         } else {
             self.split = false;
+        }
+        if let Some(stereo) = &mut self.stereo_commit {
+            if self.edit {
+                *stereo = false;
+            } else {
+                ui.checkbox(stereo, "Commit stereo output").on_hover_text("Print the final Down Mixer as one stereo track. Leave unchecked for one track per surround pair.");
+            }
         }
         ui.checkbox(&mut options.consolidate, "Consolidate Clips");
         group(ui, "Render Automation", |ui| {
