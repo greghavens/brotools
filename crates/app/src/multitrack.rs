@@ -135,6 +135,8 @@ pub struct Shared {
     /// Two per track.
     peaks: Vec<AtomicU32>,
     notices: Notices,
+    /// Longest all-zero span following signal, in capture frames.
+    quiet: OnceLock<u64>,
     /// One bit for each `Cause` so far. Any of them ends the take.
     causes: AtomicU32,
     /// A stop was asked for, which playback may not have heard of yet.
@@ -238,6 +240,7 @@ impl Shared {
             high_water: AtomicU64::new(0),
             peaks: (0..2 * armed.len()).map(|_| AtomicU32::new(0)).collect(),
             notices: Notices::default(),
+            quiet: OnceLock::new(),
             causes: AtomicU32::new(0),
             leaving: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -726,6 +729,9 @@ fn fill(
         })
         .collect::<Vec<_>>();
     let mut frames = 0;
+    let mut after_signal = false;
+    let mut silent = 0u64;
+    let mut longest = 0;
     let mut asked = None;
     loop {
         // A failure only asks the callback to stop. Drain until no block can
@@ -756,10 +762,22 @@ fn fill(
                 break;
             }
             let (first, second) = chunk.as_slices();
-            for (x, i) in first.iter().chain(second).zip(owner.iter().cycle()) {
-                // The other tracks keep what is already queued.
-                let write = |w: &mut WavTake<_>| w.write_sample(*x);
-                attempt(&mut writers[*i], &mut faults[*i], broken, write);
+            // The ring capacity, writes and reads are all whole frames.
+            // Check the raw input here, before quantization, off the audio thread.
+            for frame in first.chunks_exact(width).chain(second.chunks_exact(width)) {
+                let mut signal = false;
+                for (&x, &i) in frame.iter().zip(&owner) {
+                    signal |= x != 0.;
+                    let write = |w: &mut WavTake<_>| w.write_sample(x);
+                    attempt(&mut writers[i], &mut faults[i], broken, write);
+                }
+                if signal {
+                    after_signal = true;
+                    silent = 0;
+                } else if after_signal {
+                    silent += 1;
+                    longest = longest.max(silent);
+                }
             }
             chunk.commit_all();
             frames += count as u64;
@@ -771,6 +789,9 @@ fn fill(
             break;
         }
         thread::sleep(Duration::from_millis(4));
+    }
+    if longest >= u64::from(rate) {
+        let _ = shared.quiet.set(longest);
     }
     if frames != shared.frames.load(Acquire) {
         shared.fail(Cause::File);
@@ -1424,6 +1445,12 @@ impl Multitrack {
         }
         self.shared.bound();
         let mut notices = self.notices();
+        if let Some(frames) = self.shared.quiet.get() {
+            add(
+                &mut notices,
+                &format!("all inputs silent for {frames} frames after signal"),
+            );
+        }
         let clock = self.shared.clock.as_ref();
         if clock.is_some_and(|c| c.lead().is_none()) {
             add(&mut notices, "latency not measured");
