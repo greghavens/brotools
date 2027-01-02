@@ -67,6 +67,8 @@ pub(super) struct Freezer {
     job: Option<Job>,
     /// The choices of the last dialogs.
     commit: Commit,
+    split_count: Option<usize>,
+    split: bool,
     bounce: Bounce,
     mix: Mixdown,
     listening: Option<CopyFormat>,
@@ -94,6 +96,8 @@ impl Default for Freezer {
             kinds: Kinds::ALL,
             open: None,
             job: None,
+            split_count: None,
+            split: false,
             commit: Commit {
                 tracks: BTreeSet::new(),
                 up_to: None,
@@ -681,6 +685,8 @@ impl Studio {
         }
         let commit = &mut self.freezer.commit;
         (commit.tracks, commit.up_to) = (tracks, up_to);
+        self.freezer.split = false;
+        self.freezer.split_count = self.doc.as_ref().and_then(|d| d.split_commit_count(commit));
         self.freezer.edit &= self.time_range().is_some();
         self.freezer.open = Some(Dialog::Commit);
     }
@@ -962,6 +968,12 @@ impl Studio {
             },
         };
         let done = match dialog {
+            Dialog::Commit if self.freezer.split && !self.freezer.edit => {
+                let options = self.freezer.commit.clone();
+                self.render("Commit", move |doc, path, pool, reserved, watch| {
+                    doc.commit_split_offsets(path, pool, &options, reserved, watch)
+                })
+            }
             Dialog::Commit => {
                 let mut options = self.freezer.commit.clone();
                 options.range = range.filter(|_| self.freezer.edit);
@@ -1223,6 +1235,14 @@ impl Freezer {
                 &WHAT[..1 + usize::from(ranged)],
             );
         });
+        if !self.edit
+            && let Some(count) = self.split_count
+        {
+            ui.checkbox(&mut self.split, format!("Split by input delay ({count} tracks)"))
+                .on_hover_text("Keep different input delays live across seeks and loop turns. Each delay gets its own committed track.");
+        } else {
+            self.split = false;
+        }
         ui.checkbox(&mut options.consolidate, "Consolidate Clips");
         group(ui, "Render Automation", |ui| {
             ui.checkbox(&mut options.volume, "Volume and Mute");
