@@ -154,6 +154,44 @@ fn mixed_bus_offsets_require_a_current_explicit_choice() -> Result<()> {
     Ok(())
 }
 #[test]
+fn delayed_sends_offer_a_single_freeze_per_input_in_the_window() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        d.tracks[0].props.delay.offset = 100;
+        d.tracks[1].props.delay.offset = -70;
+        for (i, t) in d.tracks.iter_mut().enumerate() {
+            t.routing.sends.push(brotools_engine::Send {
+                bus: "Band".into(),
+                gain: 0.7,
+                pre_fader: i == 0,
+                ..Default::default()
+            });
+        }
+        d.tracks.push(Track::auxiliary("Band".into()));
+        Ok(set([2]))
+    })?;
+    w.studio.choose(set([2]));
+    let before = doc(&w).clone();
+    w.studio.press_render(2, Press::Toggle);
+    assert_eq!(
+        w.studio
+            .freezer
+            .pending
+            .as_ref()
+            .and_then(|p| p.inputs.clone()),
+        Some((2, vec![0, 1]))
+    );
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let at = w.word("Freeze Inputs Instead").expect("mixed delay choice");
+    w.hit(at + vec2(5., 5.), egui::PointerButton::Primary);
+    assert_eq!(wait(&mut w), "Frozen");
+    assert_eq!(frozen(&w), [true, true, false]);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
 fn commit_makes_new_tracks_from_the_dialog() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.choose(set([0]));
