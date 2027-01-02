@@ -589,6 +589,36 @@ impl Studio {
                 && spec(&i.plugin).is_some()
         })
     }
+    // No helper may be driven by both live players. When retiring the
+    // only hosted insert the outgoing player is its sole audio client.
+    // The completed successor must still pass native_chain and ready.
+    fn outgoing_chain(&self, doc: &Session, track: usize, change: &Change) -> bool {
+        if Self::native_chain(doc) {
+            return true;
+        }
+        let slot = match change {
+            Change::Remove(slot) | Change::Replace(slot, _) => *slot,
+            _ => return false,
+        };
+        let Some(plugs) = self.hosts.plugs() else {
+            return false;
+        };
+        let Some(old) = doc.tracks.get(track).and_then(|t| t.inserts.get(slot)) else {
+            return false;
+        };
+        let Some(kept) = &old.foreign else {
+            return false;
+        };
+        if !plugs.fits(kept.instance, old.key.is_some()) {
+            return false;
+        }
+        doc.tracks.iter().flat_map(|t| &t.inserts).all(|insert| {
+            insert.hardware.is_none()
+                && insert.outside.is_none()
+                && (std::ptr::eq(insert, old)
+                    || (insert.foreign.is_none() && spec(&insert.plugin).is_some()))
+        })
+    }
     /// Change the chain as one operation. Returns whether there was a change.
     pub(super) fn change_chain(&mut self, track: usize, mut change: Change) -> Result<bool> {
         if let Change::Found(_, new) = &mut change {
@@ -603,7 +633,10 @@ impl Studio {
             && !self.aside
             && self.tape.live.is_none()
             && self.playback.as_ref().is_some_and(|p| p.clock().is_none())
-            && self.doc.as_ref().is_some_and(Self::native_chain);
+            && self
+                .doc
+                .as_ref()
+                .is_some_and(|doc| self.outgoing_chain(doc, track, &change));
         self.editing.carry = self.rack.editing_chain || matches!(change, Change::Steps(..));
         let before = self.reshape(track, change);
         self.rack.editing_chain = false;
