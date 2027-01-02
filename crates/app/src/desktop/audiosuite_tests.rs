@@ -265,7 +265,14 @@ fn overwrite_a_time_range_only_inside_one_print() {
         .job
         .insert
         .set(&super::spec("trim").unwrap().params[0], -6.);
-    rig.select(22000..26000);
+    rig.studio.doc.as_mut().unwrap().tracks[0].clips[1].start = 19000;
+    rig.select(21000..25000);
+    let prior = rig.studio.doc.clone();
+    picker::ANSWER.set(Some(rfd::MessageDialogResult::Cancel));
+    rig.render();
+    assert_eq!(rig.studio.doc, prior);
+    assert_eq!(rig.studio.history.done(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     picker::ANSWER.set(Some(rfd::MessageDialogResult::Yes));
     rig.render();
     let changed = std::fs::read(&path).unwrap();
@@ -282,9 +289,9 @@ fn overwrite_a_time_range_only_inside_one_print() {
         rig.spans(),
         [
             (0, 0, 10000),
-            (20000, 20000, 2000),
-            (22000, 22000, 4000),
-            (26000, 26000, 4000)
+            (19000, 20000, 2000),
+            (21000, 22000, 4000),
+            (25000, 26000, 4000)
         ]
     );
     let latest = rig.studio.doc.clone();
