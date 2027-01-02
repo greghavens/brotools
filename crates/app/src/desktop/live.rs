@@ -1365,6 +1365,17 @@ impl Studio {
             let clock = self.playback.as_ref().and_then(|p| p.clock());
             let late = clock.is_some_and(|c| c.before() < 0);
             let retire = doc.is_some() && self.tape.retire_destructive;
+            let stretch = doc
+                .filter(|_| {
+                    !cancelled
+                        && old.values().any(|clip| {
+                            clip.props
+                                .warp
+                                .as_ref()
+                                .is_some_and(|warp| warp.live.is_some())
+                        })
+                })
+                .cloned();
             let rendered = doc
                 .filter(|d| {
                     self.tape.follow_destructive
@@ -1408,7 +1419,8 @@ impl Studio {
                         let why = "the take began too late, so the old file stays as it was";
                         return Some((take.track, (old.clone(), Err(why.into()))));
                     }
-                    let mut one = overwrite::weave(old, new, take, &project, &reserved);
+                    let mut one =
+                        overwrite::weave(stretch.as_ref(), old, new, take, &project, &reserved);
                     if let Ok((joined, made)) = &mut one
                         && new.offset == 0
                         && new.frames == take.kept
