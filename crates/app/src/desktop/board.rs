@@ -79,6 +79,7 @@ pub(super) enum Do {
     Batch,
     Sort(SortBy),
     Duplicate,
+    SwitchInstrument,
     Extract,
     Split,
     Active(bool),
@@ -576,6 +577,23 @@ impl Studio {
         match what {
             Do::New => self.new_tracks(),
             Do::Click => self.create_click()?,
+            Do::SwitchInstrument => {
+                if self.tape.live.is_some() {
+                    return Err("stop recording before switching playlists".into());
+                }
+                let original = self
+                    .original
+                    .clone()
+                    .ok_or("open the original PTX session")?;
+                let rows = chosen.iter().copied().collect::<Vec<_>>();
+                let [a, b] = rows.as_slice() else {
+                    return Err("choose the instrument and its alternate".into());
+                };
+                self.rework("Switched instrument playlists", |next, _, _| {
+                    original.switch_instrument(next, *a, *b)?;
+                    Ok(chosen.clone())
+                })?;
+            }
             Do::Extract => {
                 if some()?
                     .iter()
@@ -1186,6 +1204,13 @@ impl Studio {
         }
         p.item(ui, open, "Group…", "Ctrl+G", Do::Group(groups::Act::New));
         p.item(ui, any, "Duplicate…", "Alt+Shift+D", Do::Duplicate);
+        p.item(
+            ui,
+            self.original.is_some() && chosen.len() == 2 && all(Kind::Instrument),
+            "Switch Instrument Playlists",
+            "",
+            Do::SwitchInstrument,
+        );
         p.item(ui, all(Kind::Audio), "Split Into Mono", "", Do::Split);
         p.item(ui, all(Kind::Audio), EXTRACT, "", Do::Extract);
         let name = if off { "Make Active" } else { "Make Inactive" };
