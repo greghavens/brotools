@@ -98,7 +98,7 @@ def note_clip(name, midi):
     return clip
 
 
-def export(src, dest):
+def export(src, dest, vst3=False):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
         result = dict(pairs)
@@ -116,13 +116,16 @@ def export(src, dest):
     require(isinstance(doc["tracks"], list) and 0 < len(doc["tracks"]) <= MAX_TRACKS,
             "expected audio tracks")
     tracks = []
+    extra = {"midi", "gain_points", "mute_points"}
+    if vst3:
+        extra.add("inserts")
     for track in doc["tracks"]:
-        require(isinstance(track, dict) and track.keys() - {"midi", "gain_points", "mute_points"} == {"name", "gain", "balance", "mute", "clips"}
+        require(isinstance(track, dict) and track.keys() - extra == {"name", "gain", "balance", "mute", "clips"}
                 and all(type(track[k]) in (int, float) for k in ("gain", "balance"))
                 and 0 <= track["gain"] <= 4 and -1 <= track["balance"] <= 1 and type(track["mute"]) is bool,
                 "expected balance from -1 to 1 and gain from zero to four")
         if "midi" in track:
-            require(track["clips"] == [] and isinstance(track["name"], str),
+            require("inserts" not in track and track["clips"] == [] and isinstance(track["name"], str),
                     "expected a named instrument without audio")
             tracks.append((track["name"], note_clip(track["name"], track["midi"])))
             continue
@@ -146,8 +149,49 @@ def export(src, dest):
     write_project(dest, tracks, rate, doc["tracks"])
 
 
-def write_controls(track, lane, source, rate, ref):
+def write_devices(channel, inserts, ref, archive, remaining):
+    require(isinstance(inserts, list) and 1 <= len(inserts) <= 10, "expected one to ten effects")
+    devices = ET.SubElement(channel, "Devices")
+    for i, insert in enumerate(inserts):
+        require(isinstance(insert, dict) and insert.keys() - {"bypass"} == {"plugin", "foreign"}
+                and insert["plugin"] == "" and type(insert.get("bypass", False)) is bool,
+                "expected an ordinary hosted effect without automation or sidechain")
+        kept = insert["foreign"]
+        require(isinstance(kept, dict) and kept.keys() - {"vendor", "version"} ==
+                {"format", "id", "name", "state"} and kept["format"] == "vst3"
+                and all(isinstance(v, str) for v in kept.values()) and kept["name"].strip(),
+                "expected only VST3 identity and embedded state")
+        identity = uuid.UUID(kept["id"])
+        require(kept["id"] == identity.hex.upper(), "expected a native VST3 class ID")
+        info = dict(deviceRole="audioFX", deviceID=str(identity), deviceName=kept["name"])
+        for key, attr in [("vendor", "deviceVendor"), ("version", "pluginVersion")]:
+            if key in kept:
+                info[attr] = kept[key]
+        device = ET.SubElement(devices, "Vst3Plugin", **info)
+        ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
+        raw = bytes.fromhex(kept["state"])
+        require(raw[:4] == b"VST3" and len(raw) >= 8, "invalid native preset")
+        length, = struct.unpack_from("<I", raw, 4)
+        data = raw[8:]
+        require(0 < length <= len(data), "invalid VST3 component")
+        chunks = [(b"Comp", 48, length)]
+        if length < len(data):
+            chunks.append((b"Cont", 48 + length, len(data) - length))
+        header = struct.pack("<4si32sq", b"VST3", 1, kept["id"].encode(), 48 + len(data))
+        table = struct.pack("<4si", b"List", len(chunks))
+        payload = header + data + table + b"".join(struct.pack("<4sqq", *c) for c in chunks)
+        require(vst_state(payload, kept["id"]) == kept["state"].lower(), "preset not preserved")
+        remaining[0] -= len(payload)
+        require(remaining[0] >= 0, "combined presets exceed 3 MiB")
+        path = f"plugins/{ref}-{i + 1}.vstpreset"
+        archive.writestr(path, payload)
+        ET.SubElement(device, "State", path=path, external="false")
+
+
+def write_controls(track, lane, source, rate, ref, archive, remaining):
     channel = ET.Element("Channel")
+    if "inserts" in source:
+        write_devices(channel, source["inserts"], ref, archive, remaining)
     for key, tag, default in [("mute", "Mute", False), ("balance", "Pan", 0), ("gain", "Volume", 1)]:
         curve = source.get(key + "_points", [])
         require(isinstance(curve, list), "invalid automation curve")
@@ -324,6 +368,7 @@ def write_project(dest, timeline, expected=None, sources=None):
         staged = Path(work) / "session.dawproject"
         with ZipFile(staged, "w") as archive:
             archive.writestr("metadata.xml", "<MetaData/>")
+            remaining = [3 << 20]
             stored = {}
             for i, (name, events) in enumerate(timeline, 1):
                 unique(name, names)
@@ -333,7 +378,7 @@ def write_project(dest, timeline, expected=None, sources=None):
                 lane = ET.SubElement(lanes, "Lanes", track=ref)
                 clips = ET.SubElement(lane, "Clips")
                 if sources:
-                    write_controls(track, lane, sources[i - 1], expected, str(i))
+                    write_controls(track, lane, sources[i - 1], expected, str(i), archive, remaining)
                 if kind == "notes":
                     clips.append(events)
                     continue
@@ -604,6 +649,7 @@ if __name__ == "__main__":
     timeline.add_argument("--join-notes", action="store_true",
                           help="combine disjoint note clips per track, discarding clip boundaries")
     edits = commands.add_parser("export", help="write plain native WAV edits to DAWproject")
+    edits.add_argument("--vst3", action="store_true", help="include plain VST3 effect presets")
     edits.add_argument("session", type=Path)
     edits.add_argument("project", type=Path)
     args = parser.parse_args()
@@ -611,7 +657,7 @@ if __name__ == "__main__":
         if args.action == "pack":
             pack(args.project, args.wavs)
         elif args.action == "export":
-            export(args.session, args.project)
+            export(args.session, args.project, args.vst3)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False)):
