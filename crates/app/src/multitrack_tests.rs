@@ -267,8 +267,6 @@ fn what_plays_around_a_take_is_no_part_of_it() -> Result<()> {
 
 #[test]
 fn report_a_full_second_of_digital_silence_after_signal_without_cutting_the_take() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let armed = arm(dir.path(), &[Inputs::Stereo(0, 1)]);
     let rate = 48_000;
     for (case, quiet, start, resumed, expect) in [
         ("rest", 47_999, true, true, false),
@@ -276,6 +274,8 @@ fn report_a_full_second_of_digital_silence_after_signal_without_cutting_the_take
         ("lost to end", 57_793, true, false, true),
         ("lead in", 48_001, false, true, false),
     ] {
+        let dir = tempfile::tempdir()?;
+        let armed = arm(dir.path(), &[Inputs::Stereo(0, 1)]);
         let (take, mut capture) = Multitrack::prepare(&armed, 2, rate, 0, None, None)?;
         let mut data = vec![0.; (quiet + 2) * 2];
         if start {
