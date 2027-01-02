@@ -223,6 +223,48 @@ def timeline_clip(archive, clip, work, entries, rates, assets):
     return dict(media=path.name, sha256=digest, start=start, offset=offset, frames=length, gain=1)
 
 
+def note_track(name, clips):
+    # A single unlooped window can be represented by the native MIDI sheet.
+    # At the session default of 120 BPM, 960 PPQ gives 1920 ticks per second.
+    clip, = clips
+    c = node(clip, "Clip", "time duration playStart contentTimeUnit id")
+    require(c["contentTimeUnit"] == "seconds" and float(c.get("playStart", 0)) == 0,
+            "expected an untrimmed seconds-based note clip")
+    start = sample(c["time"], 1920)
+    length = sample(c["duration"], 1920)
+    require(length and start + length <= 1 << 40, "unsupported note extent")
+    notes, = clip
+    attrs = node(notes, "Notes", "timeUnit id")
+    require(attrs.get("timeUnit", "seconds") == "seconds" and len(notes),
+            "expected note times in seconds")
+    events = []
+    for note in notes:
+        n = node(note, "Note", "time duration key channel vel rel")
+        key, channel = int(n["key"]), int(n["channel"])
+        require(not len(note) and 0 <= key < 128 and 0 <= channel < 16,
+                "unsupported key, channel or expression")
+        on = sample(n["time"], 1920)
+        off = on + sample(n["duration"], 1920)
+        require(on < off <= length, "note crosses clip edge")
+        for tick, status, value in [(on, 144, n["vel"]), (off, 128, n["rel"])]:
+            velocity = sample(value, 127)
+            require(velocity <= 127 and (velocity or status == 128), "invalid MIDI velocity")
+            events.append(dict(tick=start + tick, status=status + channel, data=[key, velocity]))
+    events.sort(key=lambda e: (e["tick"], e["status"] >> 4))
+    held = set()
+    for event in events:
+        voice = event["status"] % 16, event["data"][0]
+        if event["status"] >= 144:
+            require(voice not in held, "overlapping notes on the same key and channel")
+            held.add(voice)
+        else:
+            held.remove(voice)
+    events.insert(0, dict(tick=0, status=255, meta=3, data=list(name.encode())))
+    events.append(dict(tick=start + length, status=255, meta=47, data=[]))
+    return dict(name=name, gain=1, balance=0, mute=False, clips=[],
+                midi=dict(format=1, ppq=960, events=events))
+
+
 def unpack(src, dest, timeline=False):
     """Only create a new directory. Never extract archive paths directly."""
     with ZipFile(src) as archive:
@@ -253,13 +295,17 @@ def unpack(src, dest, timeline=False):
             files, tracks, assets = [], [], {}
             for i, (track, lane) in enumerate(zip(structure, lanes), 1):
                 t = node(track, "Track", "id name contentType")
-                require(not len(track) and t["contentType"] == "audio", "expected plain audio tracks")
+                require(not len(track) and (t["contentType"] == "audio" or
+                        (timeline and t["contentType"] == "notes")), "expected plain tracks")
                 unique(t["name"], names)
                 require(t["id"] not in refs and node(lane, "Lanes", "track id")["track"] == t["id"],
                         "track reference mismatch")
                 refs.add(t["id"])
                 clips, = lane
                 node(clips, "Clips", "id")
+                if timeline and t["contentType"] == "notes":
+                    tracks.append(note_track(t["name"], clips))
+                    continue
                 if timeline:
                     require(len(clips) > 0, "expected clips on each track")
                     events = [timeline_clip(archive, event, work, entries, rates, assets)
@@ -299,7 +345,7 @@ def unpack(src, dest, timeline=False):
             require(not entries, "unexpected media or data")
             if timeline:
                 project = Path(work) / "Session.brotools"
-                doc = dict(version=1, sample_rate=next(iter(rates)), tracks=tracks)
+                doc = dict(version=1, sample_rate=next(iter(rates), 48000), tracks=tracks)
                 project.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
                 files = [asset[0] for asset in assets.values()] + [project]
             dest.mkdir()
@@ -319,7 +365,7 @@ if __name__ == "__main__":
     read = commands.add_parser("unpack")
     read.add_argument("project", type=Path)
     read.add_argument("folder", type=Path)
-    timeline = commands.add_parser("timeline", help="import whole-sample WAV edits into a new session")
+    timeline = commands.add_parser("timeline", help="import whole-sample WAV edits and plain note tracks into a new session")
     timeline.add_argument("project", type=Path)
     timeline.add_argument("folder", type=Path)
     edits = commands.add_parser("export", help="write plain native WAV edits to DAWproject")
