@@ -2618,7 +2618,12 @@ fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result
             let mut sum = Track::auxiliary("Mix".into());
             sum.props.delay.offset = -93;
             sum.inserts.push(with("trim", &[("gain", -4.)]));
+            sum.routing.output = Some("Print".into());
             b.doc.tracks.push(sum);
+            let mut print = Track::auxiliary("Print".into());
+            print.props.delay.offset = 75;
+            print.inserts.push(with("comp", &[("threshold", -20.)]));
+            b.doc.tracks.push(print);
         }
         let options = plain([3]);
         assert_eq!(b.doc.split_commit_count(&options), None);
@@ -2628,14 +2633,22 @@ fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result
         let loops = heard_in_loop(&b)?;
         let before = b.doc.clone();
         if via_mix {
-            for route in ["inactive", "another aux", "parallel tap"] {
+            for route in [
+                "inactive",
+                "return cycle",
+                "parallel tap",
+                "missing output",
+                "back to bus",
+            ] {
                 let mut other = before.clone();
                 other.tracks.push(Track::auxiliary("Third".into()));
-                let mix = &mut other.tracks[4];
+                let last = &mut other.tracks[5];
                 match route {
-                    "inactive" => mix.props.inactive = true,
-                    "another aux" => mix.routing.output = Some("Third".into()),
-                    _ => mix.routing.sends.push(send("Third", 0.4, true)),
+                    "inactive" => last.props.inactive = true,
+                    "return cycle" => last.routing.output = Some("Mix".into()),
+                    "missing output" => last.routing.output = Some("Missing".into()),
+                    "back to bus" => last.routing.output = Some("Bus".into()),
+                    _ => last.routing.sends.push(send("Third", 0.4, true)),
                 }
                 assert_eq!(other.freezable_bus_inputs(3), None, "{route}");
                 assert_eq!(other.bus_input_commit(&options), None, "{route}");
