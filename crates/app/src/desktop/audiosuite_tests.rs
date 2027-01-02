@@ -250,6 +250,50 @@ fn overwrite_print_keeps_original_and_undo_plays_the_backup() {
     assert_eq!(std::fs::read(file).unwrap(), second);
 }
 #[test]
+fn overwrite_with_handles_preserves_every_byte_outside_the_clip() {
+    let mut rig = Rig::new("trim");
+    rig.studio.selection = Some((0, 1));
+    rig.render();
+    let file = rig.dir.path().join("Voice-BroTrim_01.wav");
+    let original = std::fs::read(&file).unwrap();
+    let reader = hound::WavReader::new(std::io::Cursor::new(&original)).unwrap();
+    assert_eq!(reader.duration(), 48_000);
+    let stride =
+        usize::from(reader.spec().channels) * usize::from(reader.spec().bits_per_sample / 8);
+    let start = reader.into_inner().position() as usize + 20_000 * stride;
+    let end = start + 10_000 * stride;
+    rig.own().overwrite = true;
+    rig.own()
+        .job
+        .insert
+        .set(&spec("trim").unwrap().params[0], -6.);
+    picker::ANSWER.set(Some(rfd::MessageDialogResult::Cancel));
+    rig.render();
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    picker::ANSWER.set(Some(rfd::MessageDialogResult::Yes));
+    rig.render();
+    let changed = std::fs::read(&file).unwrap();
+    assert_ne!(changed, original, "{}", rig.studio.status);
+    assert_eq!(&changed[..start], &original[..start]);
+    assert_eq!(&changed[end..], &original[end..]);
+    assert_ne!(&changed[start..end], &original[start..end]);
+    let clip = &rig.studio.doc.as_ref().unwrap().tracks[0].clips[1];
+    assert_eq!(
+        (clip.start, clip.offset, clip.frames),
+        (20_000, 20_000, 10_000)
+    );
+    assert_eq!(clip.sha256, Some(brotools_engine::sha256(&changed)));
+    rig.studio.action(Action::Undo(false));
+    let backup = &rig.studio.doc.as_ref().unwrap().tracks[0].clips[1];
+    assert_eq!(
+        std::fs::read(rig.dir.path().join(&backup.media)).unwrap(),
+        original
+    );
+    rig.studio.action(Action::Undo(true));
+    assert_eq!(std::fs::read(&file).unwrap(), changed);
+    assert_eq!(rig.spans()[1], (20_000, 20_000, 10_000));
+}
+#[test]
 fn peak_and_rms_search_leaves_the_session_alone() -> Result<()> {
     let mut rig = Rig::new("trim");
     rig.select(0..4800);
