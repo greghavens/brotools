@@ -1,5 +1,7 @@
-"""Offline DAWproject exchange for rendered, aligned WAV stems only."""
+"""Offline DAWproject stem exchange and plain WAV timeline import."""
 import argparse
+import json
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -116,7 +118,48 @@ def node(element, tag, allowed=""):
     return element.attrib
 
 
-def unpack(src, dest):
+def sample(value, rate):
+    frames = float(value) * rate
+    require(math.isfinite(frames) and 0 <= frames <= 1 << 53 and
+            abs(round(frames) - frames) < 0.0001, "expected whole sample positions")
+    return round(frames)
+
+
+def timeline_clip(archive, clip, work, entries, rates, assets):
+    c = node(clip, "Clip", "time duration playStart contentTimeUnit id")
+    require(c.get("contentTimeUnit") == "seconds", "expected seconds for clip content")
+    item, = clip
+    a = node(item, "Audio", "duration channels sampleRate id")
+    link, = item
+    entry = node(link, "File", "path")["path"]
+    require(not len(link) and entry and not entry.endswith("/"), "expected embedded WAV")
+    if entry not in assets:
+        require(entry in entries, "missing embedded WAV")
+        entries.remove(entry)
+        path = Path(work) / f"Audio-{len(assets) + 1:04}.wav"
+        with archive.open(entry) as src, path.open("xb") as out:
+            shutil.copyfileobj(src, out)
+        with path.open("rb") as src:
+            channels, rate, total = audio(src, path.stat().st_size)
+            src.seek(0)
+            digest = hashlib.sha256()
+            for block in iter(lambda: src.read(1 << 20), b""):
+                digest.update(block)
+        rates.add(rate)
+        require(len(rates) == 1 and 8000 <= rate <= 192000, "unsupported session rate")
+        assets[entry] = path, channels, rate, total, digest.hexdigest()
+    path, channels, rate, total, digest = assets[entry]
+    require(int(a["channels"]) == channels and int(a["sampleRate"]) == rate
+            and sample(a["duration"], rate) == total, "audio format mismatch")
+    start = sample(c["time"], rate)
+    offset = sample(c.get("playStart", 0), rate)
+    length = sample(c["duration"], rate)
+    require(length and offset + length <= total and start + length <= 1 << 53,
+            "invalid clip extent")
+    return dict(media=path.name, sha256=digest, start=start, offset=offset, frames=length, gain=1)
+
+
+def unpack(src, dest, timeline=False):
     """Only create a new directory. Never extract archive paths directly."""
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
@@ -143,7 +186,7 @@ def unpack(src, dest):
         names, refs, rates = set(), set(), set()
         require(0 < len(structure) == len(lanes) <= MAX_TRACKS, "expected one lane per track")
         with tempfile.TemporaryDirectory(dir=dest.parent) as work:
-            files = []
+            files, tracks, assets = [], [], {}
             for i, (track, lane) in enumerate(zip(structure, lanes), 1):
                 t = node(track, "Track", "id name contentType")
                 require(not len(track) and t["contentType"] == "audio", "expected plain audio tracks")
@@ -153,6 +196,16 @@ def unpack(src, dest):
                 refs.add(t["id"])
                 clips, = lane
                 node(clips, "Clips", "id")
+                if timeline:
+                    require(len(clips) > 0, "expected clips on each track")
+                    events = [timeline_clip(archive, event, work, entries, rates, assets)
+                              for event in clips]
+                    events.sort(key=lambda e: e["start"])
+                    for left, right in zip(events, events[1:]):
+                        require(left["start"] + left["frames"] <= right["start"],
+                                "overlapping clips need a rendered track")
+                    tracks.append(dict(name=t["name"], gain=1, balance=0, mute=False, clips=events))
+                    continue
                 clip, = clips
                 c = node(clip, "Clip", "time duration playStart contentTimeUnit id")
                 require(float(c["time"]) == float(c.get("playStart", 0)) == 0 and
@@ -180,6 +233,11 @@ def unpack(src, dest):
                             "clip length mismatch")
                 files.append(path)
             require(not entries, "unexpected media or data")
+            if timeline:
+                project = Path(work) / "Session.brotools"
+                doc = dict(version=1, sample_rate=next(iter(rates)), tracks=tracks)
+                project.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+                files = [asset[0] for asset in assets.values()] + [project]
             dest.mkdir()
             # Never delete a published path. A failed link can leave complete
             # files in the new directory, but cannot replace an existing file.
@@ -197,12 +255,15 @@ if __name__ == "__main__":
     read = commands.add_parser("unpack")
     read.add_argument("project", type=Path)
     read.add_argument("folder", type=Path)
+    timeline = commands.add_parser("timeline", help="import whole-sample WAV edits into a new session")
+    timeline.add_argument("project", type=Path)
+    timeline.add_argument("folder", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "pack":
             pack(args.project, args.wavs)
         else:
-            for file in unpack(args.project, args.folder):
+            for file in unpack(args.project, args.folder, args.action == "timeline"):
                 print(file)
     except (OSError, ValueError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
