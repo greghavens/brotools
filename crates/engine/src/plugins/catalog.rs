@@ -1822,6 +1822,7 @@ pub static CATALOG: &[Spec] = &[
                 hidden: true,
                 ..switch("alone", "Limit and randomize without a change", false)
             },
+            pick("apply", "Apply to", &["Note On", "Note Off", "Both"], 0.),
         ],
         replaces: &[(PTX_MAKER, "VlCr")],
         role: Role::Notes,
