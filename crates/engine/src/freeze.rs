@@ -42,6 +42,18 @@ fn is_even(shift: &i64) -> bool {
     *shift == 0
 }
 impl Track {
+    /// No effect memory or control changes can cross an input delay.
+    /// A static native Trim simply multiplies each sample by a constant.
+    pub(super) fn only_static_trim(&self) -> bool {
+        self.inserts.iter().all(|s| {
+            s.plugin == "trim"
+                && s.foreign.is_none()
+                && s.outside.is_none()
+                && s.hardware.is_none()
+                && s.key.is_none()
+                && s.moves.is_empty()
+        })
+    }
     /// The clips on the timeline and those of the frozen audio.
     pub(super) fn recordings(&self) -> impl Iterator<Item = &Clip> {
         let frozen = self.frozen.iter().flat_map(|f| f.every());
@@ -266,14 +278,7 @@ impl Session {
                 || delay.offset_off
                 || delay.unreported
                 || delay.offset.unsigned_abs() > delay_limit(self.sample_rate) as u64
-                || t.inserts.iter().any(|s| {
-                    s.plugin != "trim"
-                        || s.foreign.is_some()
-                        || s.outside.is_some()
-                        || s.hardware.is_some()
-                        || s.key.is_some()
-                        || !s.moves.is_empty()
-                })
+                || !t.only_static_trim()
             {
                 return None;
             }
