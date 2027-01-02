@@ -686,6 +686,7 @@ enum Ask {
     /// The same, unless that one is heard already.
     Follow(PathBuf),
     Take(Vec<PathBuf>),
+    Guitar(Vec<PathBuf>),
     /// Another browser for this folder.
     New(PathBuf),
 }
@@ -1553,6 +1554,11 @@ impl Studio {
                             if let Some(action) = own.libraries(ui, libraries, library_name) {
                                 change = Some(action);
                             }
+                            if ui.add_enabled(session.is_some() && !own.chosen.is_empty(),egui::Button::new("Show Guitar Clips"))
+                                .on_hover_text("Select current-session Bro Amp clips using these audio paths. Clears Clip List audio filters and sorts by amp voice.").clicked(){
+                                let files=own.rows.iter().filter(|e|matches!(e.kind,Kind::Audio(_)) && own.chosen.contains(&e.path)).map(|e|e.path.clone()).collect();
+                                ask=Some(Ask::Guitar(files));
+                            }
                             ui.menu_button("Audio Tags", |ui| {
                                 ui.label("Replace tags on selected audio");
                                 ui.add(
@@ -1651,6 +1657,7 @@ impl Studio {
             self.hear_file(file.clone());
         }
         match asked {
+            Some(Ask::Guitar(files)) => self.show_guitar_clips(files),
             Some(Ask::Open(path)) => self.open_browsed(path),
             Some(Ask::Hear(path)) => self.hear_file(path),
             Some(Ask::Follow(path)) => {
