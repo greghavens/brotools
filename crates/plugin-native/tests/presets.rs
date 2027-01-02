@@ -83,8 +83,19 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
         folder.join("Soft.lv2/manifest.ttl"),
         SOFT.replace("LIBRARY", &soft),
     )?;
+    let bank = target.path().join("Factory bank");
+    std::fs::create_dir_all(bank.join("Nested"))?;
+    std::fs::write(bank.join("Half.gain"), "32768")?;
+    std::fs::write(bank.join("Nested/Unity.GAIN"), "65536")?;
+    std::fs::write(bank.join("Ignored.txt"), "70000")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(bank.join("Half.gain"), bank.join("Ignore.gain"))?;
     let mut helper = Helper::new(HELPER);
     helper.env = vec![("BROTOOLS_TEST_PLUGIN".into(), "programs".into())];
+    helper.env.push((
+        "BROTOOLS_TEST_PRESETS".into(),
+        bank.clone().into_os_string(),
+    ));
     let scan = Scan {
         helper: &helper,
         folders: &[folder],
@@ -104,9 +115,13 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     let embedded = hosts.presets(&list, &gain)?;
     assert_eq!(
         embedded.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-        ["Quiet", "Loud"]
+        ["Quiet", "Loud", "Half level", "Unity"]
     );
-    for (preset, level) in embedded.into_iter().zip([16_384u32, 131_072]) {
+    std::fs::remove_dir_all(&bank)?;
+    for (preset, level) in embedded
+        .into_iter()
+        .zip([16_384u32, 131_072, 32_768, 65_536])
+    {
         let state = preset.state.ok_or("missing CLAP state")?;
         assert_eq!(&state.0[4..8], &level.to_le_bytes());
         gain.state = Some(state.clone());
