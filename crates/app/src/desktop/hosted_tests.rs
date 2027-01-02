@@ -1096,6 +1096,7 @@ fn hosted_peer_keeps_its_inverted_trim_during_edits() -> Result<()> {
 }
 #[test]
 fn moving_trim_follows_the_uninterrupted_gain_on_a_longest_hosted_peer() -> Result<()> {
+    verify_hosted_pair(&[2, 1], 0, false, Peer::Moving)?;
     verify_hosted_pair(&[2, 1], 1, true, Peer::Moving)
 }
 #[derive(PartialEq)]
@@ -1224,8 +1225,48 @@ fn verify_hosted_pair(
     plugs.still(true);
     assert!(desk.studio.hosted_edit(&append).is_none());
     plugs.still(false);
-    if !moving {
-        assert!(desk.studio.hosted_edit(&append).is_some());
+    if moving && counts[1 - target] < count {
+        assert!(desk.studio.hosted_edit(&append).is_none());
+        return Ok(());
+    }
+    assert!(desk.studio.hosted_edit(&append).is_some());
+    if moving {
+        let original = desk.studio.doc.clone().unwrap();
+        for fail in [
+            "changed",
+            "suspended",
+            "bypass",
+            "off",
+            "writing",
+            "saturation",
+        ] {
+            let mut altered = original.clone();
+            let track = &mut altered.tracks[1 - target];
+            let trim = track.inserts.last_mut().unwrap();
+            match fail {
+                "changed" => Arc::make_mut(trim.moves.get_mut("gain").unwrap())[0].gain = 0.,
+                "suspended" => {
+                    trim.suspended.insert("gain".into());
+                }
+                "bypass" => {
+                    trim.moves
+                        .insert("bypass".into(), trim.moves["gain"].clone());
+                }
+                "off" => track.props.automation.mode = brotools_engine::AutomationMode::Off,
+                "writing" => track.props.automation.mode = brotools_engine::AutomationMode::Touch,
+                _ => altered.grouping.saturation.enabled = true,
+            }
+            desk.studio.doc = Some(altered.clone());
+            altered.tracks[target].inserts.push(Insert::new("trim"));
+            assert!(desk.studio.hosted_edit(&altered).is_none(), "{fail}");
+        }
+        desk.studio.doc = Some(original);
+        let delay = desk.studio.playback.as_ref().unwrap().linear_delay;
+        for other in [None, delay.map(|d| d + 1)] {
+            desk.studio.playback.as_mut().unwrap().linear_delay = other;
+            assert!(desk.studio.hosted_edit(&append).is_none());
+        }
+        desk.studio.playback.as_mut().unwrap().linear_delay = delay;
     }
     if peer_trim {
         let peer = 1 - target;
