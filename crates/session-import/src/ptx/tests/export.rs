@@ -1596,6 +1596,24 @@ fn instrument_tracks_go_along_in_an_export() {
             assert_eq!(doc.controls[last.chunk].moves[0].at, 0);
             assert_eq!(doc.notes[last.chunk][0].at, 240 * 2000);
         }
+        if saved && up == 3300 {
+            // Cut at the next attack. The pedal move is inside that new
+            // note, well after the preceding key was released at 2880.
+            let previous = &doc.midi_clips[1];
+            assert_eq!(previous.ticks, (3120 - 1920) * 2000);
+            let note = &doc.notes[previous.chunk][0];
+            assert_eq!(
+                (note.at, note.key, note.ticks, note.release),
+                (0, 60, 960 * 2000, 127)
+            );
+            let last = &doc.midi_clips[2];
+            let note = &doc.notes[last.chunk][0];
+            assert_eq!(
+                (note.at, note.key, note.ticks, note.release),
+                (0, 53, 240 * 2000, 120)
+            );
+            assert_eq!(doc.controls[last.chunk].moves[0].at, 180 * 2000);
+        }
         if saved && up == 3000 {
             let last = &doc.midi_clips[2];
             let note = &doc.notes[last.chunk][0];
@@ -1619,7 +1637,7 @@ fn instrument_tracks_go_along_in_an_export() {
         }
         expected.push((up * 32000 / 480 - u64::from(before), 64, 0));
         assert_eq!(controllers, expected, "{label}");
-        if saved && up == 2880 {
+        if saved {
             let expected = own.tracks[0]
                 .midi
                 .as_ref()
