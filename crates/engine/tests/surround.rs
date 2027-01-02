@@ -677,6 +677,9 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     plain.tracks[0].inserts.push(verb.clone());
     routed.tracks[4].inserts.push(verb);
     let wet = play(&routed)?;
+    for side in 0..2 {
+        assert!(wet.iter().any(|x| x[side].abs() > 1e-5));
+    }
     assert!(wet != dry && wet == play(&plain)?);
     routed.tracks[3].inserts[0].bypass = true;
     let bypass = play(&routed)?;
