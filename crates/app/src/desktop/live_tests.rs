@@ -477,6 +477,8 @@ fn follow_recordings() -> Result<()> {
     assert_eq!(now.loose[1], left);
     assert_eq!(now.loose[2].media, desk.clips(1)[0].media);
     assert!(now.loose[2].props.channel.is_none());
+    assert_eq!(now.loose[2].props.recorded_on, None);
+    assert_eq!(desk.clips(1)[0].props.recorded_on, None);
     let sound = desk.audio(&now.loose[2]);
     assert_eq!(sound[1000], original[2001]);
     assert_eq!(desk.audio(&pair), original);
@@ -1597,6 +1599,12 @@ fn punches_are_cut_from_one_background_recording() -> Result<()> {
     let mut clips = desk.clips(1).to_vec();
     clips.sort_by_key(|c| c.start);
     assert_eq!(clips.len(), 5);
+    assert!(old.props.recorded_on.is_some());
+    assert!(
+        clips
+            .iter()
+            .all(|c| c.props.recorded_on == old.props.recorded_on)
+    );
     let names = clips.iter().map(clip_list::title).collect::<Vec<_>>();
     assert_eq!(
         names,
