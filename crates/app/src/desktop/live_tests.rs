@@ -1135,6 +1135,13 @@ fn loop_takes_leave_the_latest_on_the_track_and_the_rest_beside_it() -> Result<(
     assert!(names.skip(4).eq(added));
     for (own, others) in [(1, [4, 6]), (3, [5, 7])] {
         let main = doc.tracks[own].take.unwrap();
+        let id = doc.tracks[own].props.recording_id.unwrap();
+        assert_eq!(doc.tracks[own].clips[0].props.recorded_on, Some(id));
+        assert!(
+            others
+                .iter()
+                .all(|&t| doc.tracks[t].clips[0].props.recorded_on == Some(id))
+        );
         assert_eq!(main.lane, 0);
         for (n, i) in others.into_iter().enumerate() {
             let track = &doc.tracks[i];
@@ -1153,6 +1160,19 @@ fn loop_takes_leave_the_latest_on_the_track_and_the_rest_beside_it() -> Result<(
                 .all(|&i| doc.tracks[i].clips[0].media == last.media)
         );
     }
+    assert_ne!(
+        doc.tracks[1].props.recording_id,
+        doc.tracks[3].props.recording_id
+    );
+    let saved = desk.dir.path().join("Loops.brotools");
+    doc.save_new(&saved)?;
+    let restored = Session::load(&saved)?;
+    let rules = brotools_engine::MatchCriteria {
+        recorded: true,
+        time: brotools_engine::MatchTime::Any,
+        ..Default::default()
+    };
+    assert_eq!(restored.matching_alternates((1, 0), rules)?.len(), 2);
     // Every pass heard the same music through the cable.
     for i in [4, 6, 1] {
         let taken = desk.audio(&desk.clips(i)[0]);
