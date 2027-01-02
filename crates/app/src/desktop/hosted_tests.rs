@@ -1292,21 +1292,14 @@ fn verify_hosted_pair(
         let original = desk.studio.doc.clone().unwrap();
         for index in counts[other]..counts[other] + 2 {
             let slot = &original.tracks[other].inserts[index];
-            let live = desk.studio.playback.as_ref().unwrap().inserts[other][index]
-                .as_ref()
-                .unwrap()
-                .clone();
-            let mut changed = slot.clone();
-            changed.params.clear();
-            live.update(&changed);
-            assert!(desk.studio.hosted_edit(&append).is_none());
-            live.update(slot);
             let lane = if slot.plugin == "trim" {
                 "gain"
             } else {
                 "position"
             };
-            for fail in ["ride", "suspend", "bypass", "repeat", "stateful", "write"] {
+            for fail in [
+                "ride", "suspend", "bypass", "repeat", "stateful", "write", "stale",
+            ] {
                 let mut altered = original.clone();
                 let t = &mut altered.tracks[other];
                 let native = &mut t.inserts[index];
@@ -1334,6 +1327,7 @@ fn verify_hosted_pair(
                         })
                     }
                     "stateful" => *native = Insert::new("verb"),
+                    "stale" => native.params.clear(),
                     _ => t.props.automation.mode = brotools_engine::AutomationMode::Write,
                 }
                 desk.studio.doc = Some(altered.clone());
@@ -1347,7 +1341,7 @@ fn verify_hosted_pair(
         }
         assert!(desk.studio.hosted_edit(&append).is_some());
     }
-    if moving {
+    if moving || balance.is_some() {
         let original = desk.studio.doc.clone().unwrap();
         for fail in [
             "changed",
@@ -1361,6 +1355,9 @@ fn verify_hosted_pair(
             let mut altered = original.clone();
             let track = &mut altered.tracks[1 - target];
             let trim = track.inserts.last_mut().unwrap();
+            if !moving && matches!(fail, "changed" | "suspended" | "bypass" | "range") {
+                continue;
+            }
             match fail {
                 "changed" => Arc::make_mut(trim.moves.get_mut("gain").unwrap())[0].gain = 0.,
                 "suspended" => {
@@ -1614,6 +1611,24 @@ fn verify_hosted_pair(
             assert!(Arc::ptr_eq(&host.statuses()[0], active));
             assert_eq!(active.missed(), 0);
         }
+    }
+    if balance.is_some() {
+        // No further render: a change followed by immediate restoration
+        // can leave a glide in flight even when the UI values match.
+        let other = 1 - target;
+        let index = counts[other];
+        let live = desk.studio.playback.as_ref().unwrap().inserts[other][index]
+            .as_ref()
+            .unwrap();
+        let slot = &desk.studio.doc.as_ref().unwrap().tracks[other].inserts[index];
+        let mut changed = slot.clone();
+        changed.params.clear();
+        let mut edited = desk.studio.doc.clone().unwrap();
+        edited.tracks[target].inserts.push(Insert::new("trim"));
+        assert!(desk.studio.hosted_edit(&edited).is_some());
+        live.update(&changed);
+        live.update(slot);
+        assert!(desk.studio.hosted_edit(&edited).is_none());
     }
     Ok(())
 }
