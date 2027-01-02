@@ -2475,7 +2475,7 @@ fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
 }
 #[test]
 fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result<()> {
-    for tapped in [false, true] {
+    for (tapped, main) in [(false, true), (true, false), (true, true)] {
         let mut b = Bench::new(48000, &[("A", 1), ("B", 2), ("C", 1)])?;
         for (i, t) in b.doc.tracks.iter_mut().enumerate() {
             t.clips[0].start = 2400 + i as u64 * 1800;
@@ -2484,6 +2484,9 @@ fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result
             if tapped && i == 1 {
                 t.routing.sends.push(send("Bus", 0.7, true));
                 t.routing.sends.push(send("Bus", 0.21, false));
+                if main {
+                    t.routing.output = Some("Bus".into());
+                }
             } else {
                 t.routing.output = Some("Bus".into());
             }
@@ -2523,8 +2526,12 @@ fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result
         let made = commit(&mut b, &Watch::default())?;
         assert_eq!(made.tracks, BTreeSet::from([4, 5]));
         assert_eq!(b.doc.tracks[3], bus);
-        assert_eq!(b.doc.tracks[1].props.inactive, !tapped);
-        assert!(b.doc.tracks[1].routing.sends.is_empty());
+        assert_eq!(b.doc.tracks[1].props.inactive, main);
+        if main {
+            assert_eq!(b.doc.tracks[1].routing, before.tracks[1].routing);
+        } else {
+            assert!(b.doc.tracks[1].routing.sends.is_empty());
+        }
         for (t, offset) in b.doc.tracks[4..].iter().zip([-135, 120]) {
             assert_eq!(t.props.delay.offset, offset);
             assert_eq!(t.routing.output.as_deref(), Some("Bus"));
@@ -2660,8 +2667,15 @@ fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> 
         assert_eq!(b.doc.split_commit_count(&options), None);
         b.doc = clean.clone();
         b.doc.tracks[0].routing.output = Some("Bus".into());
-        assert_eq!(b.doc.split_commit_count(&options), None);
-        b.doc = if trim || mute { paired } else { clean };
+        assert_eq!(b.doc.split_commit_count(&options), Some(2));
+        let parallel = b.doc.clone();
+        b.doc = if trim || mute {
+            parallel
+        } else if pre {
+            paired
+        } else {
+            clean
+        };
         let send_count = b.doc.tracks[0].routing.sends.len();
         let live = b.play(1.2)?;
         let loops = heard_in_loop(&b)?;
@@ -2689,7 +2703,10 @@ fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> 
         )?;
         assert_eq!(made.tracks.len(), 2);
         b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
-        assert!(b.doc.tracks[0].routing.output.is_none());
+        assert_eq!(
+            b.doc.tracks[0].routing.output.as_deref(),
+            (trim || mute).then_some("Bus")
+        );
         assert_eq!(b.doc.tracks[0].routing.sends.len(), send_count);
         alike(&sought, &after_seek(&b)?);
         alike(&live, &b.play(1.2)?);
