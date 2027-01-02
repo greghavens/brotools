@@ -764,6 +764,76 @@ def side_levels(curve, volume, side, budget=None):
     return out
 
 
+def print_balance_clips(tracks, work):
+    """Apply only balance. Volume and mute remain native track controls."""
+    printed = []
+    remaining = MAX_TOTAL
+    for track in tracks:
+        curve = track.pop("balance_points", None)
+        if not curve:
+            continue
+        require("inserts" not in track, "print devices before printing balance")
+        track["balance"] = 0
+        index = 0
+        for clip in track["clips"]:
+            frames = clip["frames"]
+            size = frames * 8
+            remaining -= size + 44
+            require(remaining >= 0 and size <= 0xFFFFFFFF - 36, "printed audio exceeds WAV limits")
+            path = work / f"Balance-{len(printed) + 1:04}.wav"
+            digest = hashlib.sha256()
+            with (work / clip["media"]).open("rb") as source, path.open("xb") as out:
+                channels, rate, total = audio(source, os.fstat(source.fileno()).st_size)
+                require(channels == 2 and clip["offset"] + frames <= total, "expected stereo clip")
+                source.seek(12)
+                while True:
+                    tag, length = struct.unpack("<4sI", source.read(8))
+                    if tag == b"fmt ":
+                        kind, _, _, _, stride, bits = struct.unpack("<HHIIHH", source.read(16))
+                        source.seek(length - 16, 1)
+                    elif tag == b"data":
+                        break
+                    else:
+                        source.seek(length + length % 2, 1)
+                source.seek(clip["offset"] * stride, 1)
+                header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + size, b"WAVE",
+                                     b"fmt ", 16, 3, 2, rate, rate * 8, 8, 32, b"data", size)
+                out.write(header)
+                digest.update(header)
+                for offset in range(0, frames, 16384):
+                    count = min(16384, frames - offset)
+                    raw = source.read(count * stride)
+                    require(len(raw) == count * stride, "short stereo clip")
+                    block = bytearray(count * 8)
+                    for i in range(count):
+                        frame = clip["start"] + offset + i
+                        while index + 1 < len(curve) and curve[index + 1]["frame"] <= frame:
+                            index += 1
+                        point = curve[index]
+                        pan = point["balance"]
+                        if not point["step"] and index + 1 < len(curve):
+                            after = curve[index + 1]
+                            t = (frame - point["frame"]) / (after["frame"] - point["frame"])
+                            pan += (after["balance"] - pan) * t
+                        at = i * stride
+                        if kind == 3:
+                            left, right = struct.unpack_from("<ff", raw, at)
+                            require(math.isfinite(left) and math.isfinite(right), "nonfinite float sample")
+                        elif bits == 16:
+                            a, b = struct.unpack_from("<hh", raw, at)
+                            left, right = a / 32768, b / 32768
+                        else:
+                            left = int.from_bytes(raw[at:at + 3], "little", signed=True) / 8388608
+                            right = int.from_bytes(raw[at + 3:at + 6], "little", signed=True) / 8388608
+                        struct.pack_into("<ff", block, i * 8, left * (1 - max(0, pan)),
+                                         right * (1 + min(0, pan)))
+                    out.write(block)
+                    digest.update(block)
+            clip.update(media=path.name, sha256=digest.hexdigest(), offset=0)
+            printed.append(path)
+    return printed
+
+
 def split_sides(tracks, sample_balance=False):
     """Expand a stereo balance into isolated sides without altering the WAV."""
     out, names = [], set()
@@ -848,9 +918,10 @@ def join_panned_tracks(tracks, requested):
 
 
 def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False,
-           split_balance=False, native_ids=False, join_panners=(), sample_balance=False):
+           split_balance=False, native_ids=False, join_panners=(), sample_balance=False, print_balance=False):
     """Only create a new directory. Never extract archive paths directly."""
     split_balance = split_balance or sample_balance
+    require(not (split_balance and print_balance), "choose split or printed balance")
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
         require(len(entries) == len(archive.infolist()) <= MAX_TRACKS * (11 if vst3 else 1) + 2, "unexpected entries")
@@ -937,13 +1008,14 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
                 devices = (archive, entries, [3 << 20], app["name"] == "Bro Tools", native_ids) if vst3 else None
                 for item, track, lane in zip(tracks, structure, lanes):
                     if len(track):
-                        item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan or bool(join_panners), split_balance))
+                        item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan or bool(join_panners), split_balance or print_balance))
                 if join_panners:
                     tracks = doc["tracks"] = join_panned_tracks(tracks, join_panners)
                 if split_balance:
                     doc["tracks"] = split_sides(tracks, sample_balance)
+                printed = print_balance_clips(tracks, Path(work)) if print_balance else []
                 project.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-                files = [asset[0] for asset in assets.values()] + [project]
+                files = [asset[0] for asset in assets.values()] + printed + [project]
             require(not entries, "unexpected media or data")
             dest.mkdir()
             # Never delete a published path. A failed link can leave complete
@@ -971,6 +1043,8 @@ if __name__ == "__main__":
                           help="restore instance numbers only from your own unmodified VST3 export")
     timeline.add_argument("--split-balance", action="store_true",
                           help="convert stereo Pan curves into separate left and right gain lanes")
+    timeline.add_argument("--print-balance", action="store_true",
+                          help="print balance moves into new stereo WAVs on a single track")
     timeline.add_argument("--sample-balance", action="store_true",
                           help="split balance with sample-accurate overlapping volume ramps (250000 points total)")
     timeline.add_argument("--join-panners", action="append", metavar="NAME", default=[],
@@ -996,7 +1070,7 @@ if __name__ == "__main__":
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
                                getattr(args, "mono_pan", False), getattr(args, "split_balance", False), getattr(args, "native_ids", False),
-                               getattr(args, "join_panners", ()), getattr(args, "sample_balance", False)):
+                               getattr(args, "join_panners", ()), getattr(args, "sample_balance", False), getattr(args, "print_balance", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
