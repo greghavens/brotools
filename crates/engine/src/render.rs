@@ -1213,6 +1213,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn front_only_refuses_a_late_height_sample() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("Room.brotools");
+        let path = dir.path().join("source.wav");
+        let mut wave = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )?;
+        for _ in 0..2 * BLOCK {
+            wave.write_sample(0f32)?;
+        }
+        wave.write_sample(0.25f32)?;
+        wave.finalize()?;
+        let mut doc = Session::stems(&project, &[path])?;
+        let mut bus = Track::auxiliary("Bed".into());
+        bus.routing.wide = Some(Layout::Dome);
+        doc.tracks[0].routing.output = Some(bus.name.clone());
+        doc.tracks[0].props.surround = Some(Box::new(Surround {
+            at: Layout::Dome.speakers()[11].position().unwrap(),
+            width: 0.,
+            ..Default::default()
+        }));
+        doc.tracks.push(bus);
+        // Deliberately bypass the eligibility check. Even a bad render plan
+        // must not throw away the signal on the last height channel.
+        let job = Job {
+            front_only: true,
+            whole: true,
+            ..Job::new(1, 0)
+        };
+        let result = doc.print_track(
+            &project,
+            &mut MediaPool::default(),
+            &job,
+            dir.path(),
+            |_| Ok(()),
+        );
+        let error = result.err().expect("accepted a non-silent height pair");
+        assert!(
+            error.to_string().contains("outside the front pair"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn a_file_that_comes_in_the_last_moment_is_put_back() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("a.wav");
