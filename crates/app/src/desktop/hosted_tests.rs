@@ -919,6 +919,26 @@ fn shared_hosts_keep_their_instances_and_transport_through_edits() -> Result<()>
         assert!(next.reached() > at);
         assert!(Arc::ptr_eq(&second, &plugs.hosting(kept).unwrap()));
     }
+    // A new take must reject a structural edit before any successor is queued.
+    let (mut recording, plugs) = Desk::hosting_long(&["test/half"])?;
+    let _host = recording.opened(&plugs, 0);
+    recording.arm(&[1]);
+    recording.record()?;
+    assert!(recording.studio.tape.live.is_some());
+    assert!(
+        recording
+            .studio
+            .change_chain(0, Change::Add("trim"))
+            .is_err()
+    );
+    assert!(recording.studio.tape.live.is_some());
+    assert_eq!(
+        recording.studio.doc.as_ref().unwrap().tracks[0]
+            .inserts
+            .len(),
+        1
+    );
+    assert!(!recording.studio.rack.serial_chain);
     Ok(())
 }
 
