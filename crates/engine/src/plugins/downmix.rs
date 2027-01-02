@@ -129,11 +129,11 @@ impl Plan {
             let spec = reader.spec();
             // Read interleaved samples in file order. The explicit plan is
             // authoritative even for WAVEFORMATEXTENSIBLE speaker masks.
-            match (spec.sample_format, spec.bits_per_sample) {
-                (hound::SampleFormat::Float, 32) | (hound::SampleFormat::Int, 8 | 16 | 24 | 32) => {
-                    ()
-                }
-                _ => return Err("expected 8/16/24/32-bit PCM or 32-bit float samples".into()),
+            if !matches!(
+                (spec.sample_format, spec.bits_per_sample),
+                (hound::SampleFormat::Float, 32) | (hound::SampleFormat::Int, 8 | 16 | 24 | 32)
+            ) {
+                return Err("expected 8/16/24/32-bit PCM or 32-bit float samples".into());
             }
             let timing = (spec.sample_rate, reader.duration());
             if usize::from(spec.channels) != width
