@@ -231,6 +231,23 @@ fn validate_audio(
             why.into()
         });
     }
+    // The engine also decodes AIFF and packed formats. Matching sample
+    // properties alone cannot verify a linked WAV or PCM file.
+    if desc.kind != 0x26
+        && let Some(name) = linked_name
+    {
+        let mut header = [0; 12];
+        let mut input = File::open(path).map_err(|e| crate::source_error(path, e))?;
+        input
+            .read_exact(&mut header)
+            .map_err(|e| crate::source_error(path, e))?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+            return Err(crate::Trouble::Audio(format!(
+                "expected RIFF/WAVE for linked AAF audio descriptor: {name}"
+            ))
+            .into());
+        }
+    }
     let (spec, frames) = inspect_wav(path)?;
     if spec.sample_rate != hz
         || frames != desc.frames(0x3002)?
