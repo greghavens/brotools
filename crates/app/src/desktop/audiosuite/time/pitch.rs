@@ -133,6 +133,12 @@ mod tests {
     #[test]
     fn pitch_ratio_and_detuned_reference_are_independent() {
         let mut p = Pitch::default();
+        for cents in [-1200, -1199, -100, -99, -1, 0, 1, 99, 100, 1199, 1200] {
+            let ratio = (f64::from(cents) / 1200.).exp2();
+            p.set_ratio(ratio);
+            assert_eq!(p.cents(), cents);
+            assert_eq!(p.ratio(), ratio);
+        }
         p.set_ratio(1.5);
         assert_eq!((p.coarse, p.fine), (7, 2));
         let signal = spec("signal").unwrap();
