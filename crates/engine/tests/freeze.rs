@@ -2196,7 +2196,7 @@ fn delayed_input_effects_keep_their_memory_at_seeks_and_loops() -> Result<()> {
     b.doc.tracks[0].inserts.push(Insert::new("verb"));
     b.doc.tracks[0]
         .inserts
-        .push(stepped("trim", "gain", &[(0, -6.), (21_510, -2.)]));
+        .push(stepped("trim", "gain", &[(0, 0.4), (21_510, 0.7)]));
     b.doc.tracks[1].inserts.push(with("trim", &[("gain", -5.)]));
     let mut bus = Track::auxiliary("Live".into());
     bus.inserts
