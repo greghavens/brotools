@@ -270,7 +270,10 @@ fn peak_and_rms_search_leaves_the_session_alone() -> Result<()> {
 #[test]
 fn offline_placement_is_undoable() -> Result<()> {
     use brotools_engine::audiosuite::Command;
+    use brotools_engine::audiosuite::TimeFit;
     for (command, playlist) in [
+        (Command::Time(TimeFit::new(653)), true),
+        (Command::Time(TimeFit::new(653)), false),
         (Command::Reverse, true),
         (Command::RemoveDc, false),
         (Command::Invert, true),
