@@ -199,6 +199,7 @@ pub(super) struct Way {
     /// With the numbers of their pairs.
     from: Vec<(usize, usize)>,
     to: Option<String>,
+    anchor: Option<Box<Surround>>,
 }
 /// The strips of all pairs, each with the number of its pair.
 fn numbered(pairs: &[usize]) -> Vec<(usize, usize)> {
@@ -332,6 +333,10 @@ impl Axis {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Surround {
+    /// Move a complete speaker bed as one group. Never infer this from an
+    /// old stereo panner on a bus whose format was subsequently changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bed_anchor: bool,
     pub at: Position,
     /// How far the sides of a stereo track stand from there, 0 to 1.
     pub width: f32,
@@ -391,6 +396,7 @@ fn neutral(value: &f32) -> bool {
 impl Default for Surround {
     fn default() -> Self {
         Self {
+            bed_anchor: false,
             at: Position {
                 x: 0.,
                 y: 1.,
@@ -415,7 +421,45 @@ impl Default for Surround {
     }
 }
 impl Surround {
+    /// Room origin with full width, depth and height.
+    pub fn bed() -> Self {
+        Self {
+            bed_anchor: true,
+            at: Position {
+                x: 0.,
+                y: 0.,
+                z: 0.5,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The speaker coordinates replace both stereo offsets. The transform,
+    /// its automation and the anchor are common to every directional input.
+    fn bed_pair(&self, layout: Layout, pair: usize) -> Self {
+        let mut pan = self.clone();
+        pan.lines.retain(|axis, _| !axis.channel_offset());
+        pan.suspended.retain(|axis| !axis.channel_offset());
+        pan.lfe = 0.;
+        pan.lines.remove(&Axis::Lfe);
+        for (i, point) in pan.offsets.iter_mut().enumerate() {
+            let [x, y, z] = layout.speakers()[2 * pair + i].place;
+            *point = [x, y, z * 2. - 1.];
+        }
+        pan
+    }
+
     pub(super) fn valid(&self) -> bool {
+        if self.bed_anchor
+            && (self.object
+                || !self.line(Axis::Object).is_empty()
+                || self
+                    .lines
+                    .keys()
+                    .any(|a| a.channel_offset() || *a == Axis::Lfe))
+        {
+            return false;
+        }
         let unit = |x: f32| (0.0..=1.0).contains(&x);
         let place = |p: &Position| p.x.abs() <= 1. && p.y.abs() <= 1. && unit(p.z);
         [
@@ -688,8 +732,17 @@ impl Surround {
         if side == 0. {
             return at;
         }
-        let [x, y, z] = self.offsets[usize::from(side > 0.)];
-        let radius = side.abs() * self.spread;
+        self.transform(
+            at,
+            self.offsets[usize::from(side > 0.)],
+            side.abs() * self.spread,
+        )
+    }
+    /// Where a directional channel of a bed stands after this transform.
+    pub fn bed_position(&self, at: Position, point: Position) -> Position {
+        self.transform(at, [point.x, point.y, point.z * 2. - 1.], self.spread)
+    }
+    fn transform(&self, at: Position, [x, y, z]: [f32; 3], radius: f32) -> Position {
         let (x, y, z) = (
             x * radius * self.width,
             y * radius * self.depth_scale,
@@ -780,6 +833,12 @@ pub(super) fn is_part(exit: usize, output: Option<usize>) -> bool {
 }
 
 impl Track {
+    /// A wide auxiliary can move a group but cannot be one mono or stereo object.
+    pub fn can_anchor(&self) -> bool {
+        self.has_place()
+            || (self.routing.wide.is_some() && self.routing.auxiliary && !self.is_master())
+    }
+
     /// Whether it can stand somewhere among the speakers, and so be an object. A surround
     /// bus has its channels there already.
     pub fn has_place(&self) -> bool {
@@ -940,6 +999,19 @@ impl Session {
             self.feed(into, layout, pairs, own, 0.);
             return into;
         }
+        self.place_pair(into, layout, pairs, own, false);
+        into
+    }
+    /// Split into two mono inputs behind the bus before assigning speaker gains.
+    fn place_pair(
+        &mut self,
+        into: usize,
+        layout: Layout,
+        pairs: &[usize],
+        own: &Surround,
+        sub: bool,
+    ) {
+        let name = layout.name();
         self.feed(into, layout, pairs, own, -1.);
         let right = self.behind(name);
         self.tracks[right].routing.exit = Some(NOWHERE);
@@ -955,8 +1027,17 @@ impl Session {
             }),
             ..Default::default()
         });
-        self.feed(right, layout, pairs, own, 1.);
-        into
+        if sub {
+            let bus = self.tracks[pairs[LFE / 2]].name.clone();
+            self.tracks[right].routing.sends.push(Send {
+                bus,
+                gain: 1.,
+                pan: to_side(true),
+                ..Default::default()
+            });
+        } else {
+            self.feed(right, layout, pairs, own, 1.);
+        }
     }
     /// The strips for an output of this layout, in place of one alone. Returns those of
     /// its channels, a pair in each.
@@ -1089,7 +1170,23 @@ impl Session {
                 }
                 from.push((*k, hub));
             }
+            let track = &self.tracks[of];
+            let at = match place.checked_sub(1) {
+                None => &track.props.surround,
+                Some(n) => &track.routing.sends[n].surround,
+            };
+            let anchor = at
+                .as_deref()
+                .filter(|s| s.bed_anchor && track.routing.wide.is_some())
+                .map(|s| {
+                    Box::new(if track.is_automation_off() {
+                        s.held()
+                    } else {
+                        s.clone()
+                    })
+                });
             ways.push(Way {
+                anchor,
                 of,
                 layout,
                 from,
@@ -1108,6 +1205,13 @@ impl Session {
             (routing.output, routing.folds) = (way.to, Some(way.of));
             return self.fold(&way.from, fold);
         };
+        if let Some(anchor) = way.anchor {
+            for (index, from) in way.from {
+                let pan = anchor.bed_pair(way.layout, index);
+                self.place_pair(from, *layout, pairs, &pan, index == LFE / 2);
+            }
+            return;
+        }
         for (n, (a, from)) in way.from.iter().enumerate() {
             for (b, to) in pairs.iter().enumerate() {
                 let gain = way.layout.share(*a, *layout, b);
@@ -1133,7 +1237,7 @@ impl Session {
             let sends = track.routing.sends.iter().any(|s| s.bus == name);
             let plays = track.routing.output.as_deref() == Some(name);
             let (own, mono) = (track.props.surround.clone(), is_mono(track));
-            if let Some(own) = own.filter(|_| plays) {
+            if let Some(own) = own.filter(|p| plays && !p.bed_anchor) {
                 let into = self.stand(layout, pairs, &own, mono);
                 let sink = *sink.get_or_insert_with(|| {
                     let n = self.behind(name);
@@ -1155,7 +1259,7 @@ impl Session {
                 if send.bus != name {
                     continue;
                 }
-                let own = send.surround.clone();
+                let own = send.surround.clone().filter(|p| !p.bed_anchor);
                 let into = match &own {
                     Some(own) => self.stand(layout, pairs, own, mono),
                     None => *front.get_or_insert_with(|| self.stand(layout, pairs, &plain, false)),

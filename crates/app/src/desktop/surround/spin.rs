@@ -347,8 +347,9 @@ pub(super) fn can_hold(doc: &Session, source: Source, spin: Spin) -> bool {
             };
             let Some(pan) = pan else { return false };
             doc.is_active(i)
-                && t.has_place()
-                && t.pan.is_none_or(|p| p.right.is_some())
+                && t.can_anchor()
+                && (t.routing.wide.is_some() && pan.bed_anchor
+                    || t.has_place() && t.pan.is_none_or(|p| p.right.is_some()))
                 && t.props.automation.mode == brotools_engine::AutomationMode::Read
                 && !t.props.automation.trim
                 && !pan.suspended.contains(&spin.axis())

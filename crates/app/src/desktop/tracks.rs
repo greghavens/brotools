@@ -1166,7 +1166,7 @@ pub(super) fn send(
             mix::written(now.gain)
         ));
         egui::Popup::context_menu(&press).show(|ui| {
-            if track.has_place()
+            if track.can_anchor()
                 && let Some(&path) = paths.wide.get(&now.bus)
                 && ui.button("Open Panner…").clicked()
             {
@@ -1222,7 +1222,7 @@ pub(super) fn output(
             ui.separator();
         }
         let now = &track.routing.output;
-        if track.has_place()
+        if track.can_anchor()
             && let Some(&path) = now.as_ref().and_then(|name| paths.wide.get(name))
             && ui.button("Open Panner…").clicked()
         {
