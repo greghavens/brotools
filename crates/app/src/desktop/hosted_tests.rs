@@ -1148,7 +1148,7 @@ fn moving_trim_follows_the_uninterrupted_gain_on_either_hosted_peer() -> Result<
     verify_hosted_pair(&[2, 1], 1, true, Peer::Moving)
 }
 #[test]
-fn moving_trim_follows_its_own_slot_beside_a_fixed_processor() -> Result<()> {
+fn moving_trim_follows_its_own_slot_beside_another_processor() -> Result<()> {
     verify_hosted_pair(&[2, 1], 0, true, Peer::FixedAfter("trim"))?;
     verify_hosted_pair(&[1, 2], 0, true, Peer::FixedBefore("trim"))?;
     verify_hosted_pair(&[2, 1], 0, true, Peer::TwoTrims)?;
@@ -1496,30 +1496,18 @@ fn verify_hosted_pair(
             desk.studio.doc = Some(original.clone());
         }
         assert!(desk.studio.hosted_edit(&append).is_some());
-        if together {
-            // Equal values in a new allocation are not the prepared lane.
-            for slot in counts[other]..original.tracks[other].inserts.len() {
-                let mut altered = append.clone();
-                let line = altered.tracks[other].inserts[slot]
-                    .moves
-                    .values_mut()
-                    .next()
-                    .unwrap();
-                *line = line.to_vec().into();
-                assert_eq!(altered, append);
-                assert!(desk.studio.hosted_edit(&altered).is_none());
-            }
-        }
     }
-    if paired {
+    if together || paired {
+        // Equal values in a new allocation are not the prepared lane.
         let other = 1 - target;
         for index in counts[other]..counts[other] + 2 {
             let mut replaced = append.clone();
-            let points = replaced.tracks[other].inserts[index]
+            let line = replaced.tracks[other].inserts[index]
                 .moves
-                .get_mut("gain")
+                .values_mut()
+                .next()
                 .unwrap();
-            *points = points.to_vec().into();
+            *line = line.to_vec().into();
             assert_eq!(replaced, append);
             assert!(desk.studio.hosted_edit(&replaced).is_none());
         }
