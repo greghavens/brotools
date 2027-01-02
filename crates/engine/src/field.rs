@@ -5,14 +5,14 @@ use std::fs;
 #[derive(Default)]
 struct Tags([Option<String>; 6]);
 impl Tags {
-    fn load(path: &Path) -> Self {
+    fn load(path: &Path, side: Option<u8>) -> Self {
         wav::ixml(path)
             .ok()
             .flatten()
-            .and_then(|bytes| Self::parse(&bytes))
+            .and_then(|bytes| Self::parse(&bytes, side))
             .unwrap_or_default()
     }
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    fn parse(bytes: &[u8], side: Option<u8>) -> Option<Self> {
         use xml::reader::{EventReader, XmlEvent};
         let text = std::str::from_utf8(bytes)
             .ok()?
@@ -23,7 +23,7 @@ impl Tags {
         let mut stack: Vec<String> = Vec::new();
         let mut tags = Self::default();
         let mut value = String::new();
-        let mut tracks = 0;
+        let mut tracks = Vec::<[Option<String>; 3]>::new();
         let mut leaf = true;
         for event in EventReader::from_str(text) {
             match event.ok()? {
@@ -36,7 +36,10 @@ impl Tags {
                         return None;
                     }
                     if stack == ["BWFXML", "TRACK_LIST", "TRACK"] {
-                        tracks += 1;
+                        if tracks.len() >= 2 {
+                            return None;
+                        }
+                        tracks.push(Default::default());
                     }
                     value.clear();
                     leaf = true;
@@ -50,8 +53,8 @@ impl Tags {
                         ["PROJECT", "TAPE", "SCENE", "TAKE"]
                             .iter()
                             .position(|k| *k == key)
-                    } else if stack == ["BWFXML", "TRACK_LIST", "TRACK"] && tracks == 1 {
-                        ["NAME", "CHANNEL_INDEX"]
+                    } else if stack == ["BWFXML", "TRACK_LIST", "TRACK"] {
+                        ["NAME", "CHANNEL_INDEX", "INTERLEAVE_INDEX"]
                             .iter()
                             .position(|k| *k == key)
                             .map(|i| i + 4)
@@ -59,23 +62,38 @@ impl Tags {
                         None
                     };
                     if let Some(i) = field {
-                        if !leaf || tags.0[i].is_some() || value.len() > 1024 {
+                        let to = if i < 4 {
+                            &mut tags.0[i]
+                        } else {
+                            &mut tracks.last_mut()?[i - 4]
+                        };
+                        if !leaf || to.is_some() || value.len() > 1024 {
                             return None;
                         }
-                        tags.0[i] = Some(value.trim().into());
+                        *to = Some(value.trim().into());
                     }
                     leaf = false;
                 }
                 _ => {}
             }
         }
-        if tracks != 1 {
-            tags.0[4..].fill(None);
+        let track = match (side, tracks.as_slice()) {
+            (None, [one]) => Some(one),
+            (Some(i), [a, b]) => match (a[2].as_deref(), b[2].as_deref()) {
+                (Some("1"), Some("2")) => [a, b].get(usize::from(i)).copied(),
+                (Some("2"), Some("1")) => [b, a].get(usize::from(i)).copied(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(t) = track {
+            tags.0[4..].clone_from_slice(&t[..2]);
         }
         Some(tags)
     }
 }
 struct Channel {
+    side: Option<u8>,
     tags: Tags,
     path: PathBuf,
     digest: String,
@@ -94,12 +112,18 @@ pub struct FieldMatches {
     pub unreadable: usize,
 }
 
-fn timing(path: &Path, rate: u32) -> Result<Option<(u64, u64)>> {
+fn timing(path: &Path, rate: u32) -> Result<Option<(u64, u64, u16)>> {
     let Some(bwf) = broadcast(path)? else {
         return Ok(None);
     };
     let (spec, frames) = inspect_wav(path)?;
-    Ok((spec.channels == 1 && spec.sample_rate == rate).then_some((bwf.time_reference, frames)))
+    Ok(
+        (matches!(spec.channels, 1 | 2) && spec.sample_rate == rate).then_some((
+            bwf.time_reference,
+            frames,
+            spec.channels,
+        )),
+    )
 }
 
 impl Clip {
@@ -116,7 +140,6 @@ impl Clip {
         }
         if self.holds_notes()
             || self.right.is_some()
-            || self.props.channel.is_some()
             || self.props.warp.is_some()
             || !self.props.groups.is_empty()
         {
@@ -124,7 +147,8 @@ impl Clip {
         }
         self.movable()?;
         let guide = parent(project).join(&self.media).canonicalize()?;
-        let (stamp, long) = timing(&guide, rate)?
+        let (stamp, long, _) = timing(&guide, rate)?
+            .filter(|&(_, _, n)| matches!((n, self.props.channel), (1, None) | (2, Some(0 | 1))))
             .ok_or("the guide needs a mono broadcast WAV at the session rate")?;
         if self
             .offset
@@ -147,14 +171,14 @@ impl Clip {
             let entry = entry?;
             let path = entry.path();
             if !entry.file_type()?.is_file()
-                || path == guide
+                || (path == guide && self.props.channel.is_none())
                 || !path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("bwf"))
             {
                 continue;
             }
-            let (time, frames) = match timing(&path, rate) {
+            let (time, frames, width) = match timing(&path, rate) {
                 Ok(Some(pair)) => pair,
                 Ok(None) => continue,
                 Err(_) => {
@@ -172,11 +196,16 @@ impl Clip {
                 continue;
             }
             let digest = watch.hash(&path)?;
-            if digest != source {
+            for n in 0..width {
+                let side = (width == 2).then_some(n as u8);
+                if digest == source && side == self.props.channel {
+                    continue;
+                }
                 channels.push(Channel {
-                    tags: Tags::load(&path),
-                    path,
-                    digest,
+                    side,
+                    tags: Tags::load(&path, side),
+                    path: path.clone(),
+                    digest: digest.clone(),
                     offset,
                     frames,
                 });
@@ -185,7 +214,7 @@ impl Clip {
         channels.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(FieldMatches {
             guide: self.clone(),
-            tags: Tags::load(&guide),
+            tags: Tags::load(&guide, self.props.channel),
             project: project.to_owned(),
             rate,
             source,
@@ -210,6 +239,9 @@ impl FieldMatches {
     ];
     pub fn guide_tags(&self) -> &[Option<String>; 6] {
         &self.tags.0
+    }
+    pub fn side(&self, index: usize) -> Option<u8> {
+        self.channels.get(index)?.side
     }
     pub fn filtered(
         &self,
@@ -267,8 +299,8 @@ impl FieldMatches {
         doc.tracks[at.0].thawed()?;
         self.guide.movable()?;
         let source = parent(project).join(&self.guide.media);
-        let (guide, _) = timing(&source, self.rate)?.ok_or("missing guide time")?;
-        let (other, frames) = timing(&channel.path, self.rate)?.ok_or("missing channel time")?;
+        let (guide, _, _) = timing(&source, self.rate)?.ok_or("missing guide time")?;
+        let (other, frames, _) = timing(&channel.path, self.rate)?.ok_or("missing channel time")?;
         if frames != channel.frames
             || guide.checked_add(self.guide.offset) != other.checked_add(channel.offset)
             || watch.hash(&source)? != self.source
@@ -312,6 +344,7 @@ impl FieldMatches {
         next.media = portable_path(&channel.path, &parent(project).canonicalize()?);
         next.sha256 = Some(channel.digest.clone());
         next.offset = channel.offset;
+        next.props.channel = channel.side;
         doc.tracks[at.0].clips[at.1] = next;
         Ok(())
     }
