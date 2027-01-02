@@ -558,6 +558,15 @@ struct TrimRide {
     slot: usize,
 }
 impl Insert {
+    /// The stereo Balance processor reads Position at each delayed frame.
+    /// No other control or bypass trajectory has that guarantee.
+    pub fn can_pass_balance_automation(&self) -> bool {
+        self.plugin == "balance"
+            && !self.bypass
+            && self.suspended.is_empty()
+            && self.moves.len() == 1
+            && self.moves.get("position").is_some_and(|p| !p.is_empty())
+    }
     /// Which moving Trim controls can follow a live mix without carrying
     /// bypass history or changing the range of the gain knob.
     pub fn can_pass_trim_automation(&self) -> bool {
@@ -668,6 +677,48 @@ fn moving_trim_respects_switch_overrides_and_stale_points() {
     }
 }
 #[test]
+fn balance_position_only_accepts_the_prepared_lane() {
+    let mut insert = Insert::new("balance");
+    insert.moves.insert(
+        "position".into(),
+        vec![crate::GainPoint {
+            frame: 7,
+            gain: 0.25,
+            step: true,
+        }]
+        .into(),
+    );
+    for fault in ["edited", "bypass", "other", "suspended", "manual", "empty"] {
+        let rack = Rack::build(std::slice::from_ref(&insert), 48000, &mut 0, 1536).0;
+        let live = &rack.slots[0].live;
+        live.update(&insert);
+        assert!(live.unchanged_scalar_at(&insert, 1536));
+        assert!(!live.unchanged_scalar_at(&insert, 3072));
+        assert!(!live.fixed_scalar(&insert));
+        let mut changed = insert.clone();
+        match fault {
+            "edited" => Arc::make_mut(changed.moves.get_mut("position").unwrap())[0].gain = 0.5,
+            "bypass" => changed.bypass = true,
+            "other" => {
+                changed
+                    .moves
+                    .insert(BYPASS.into(), insert.moves["position"].clone());
+            }
+            "suspended" => {
+                changed.suspended.insert("position".into());
+            }
+            "manual" => changed.moves.clear(),
+            _ => {
+                changed.moves.insert("position".into(), Default::default());
+            }
+        }
+        assert!(!live.unchanged_scalar_at(&changed, 1536));
+        live.update(&changed);
+        live.update(&insert);
+        assert!(!live.unchanged_scalar_at(&insert, 1536));
+    }
+}
+#[test]
 fn fixed_scalar_requires_uninterrupted_settings() {
     for (plugin, id) in [("trim", "gain"), ("balance", "position")] {
         let slot = Insert::new(plugin);
@@ -699,6 +750,9 @@ pub struct Live {
     reduction: AtomicU32,
     tuning: Option<tuner::Meter>,
     trim: Option<Box<TrimRide>>,
+    /// The same immutable lane as Lines::new. A replacement curve
+    /// invalidates the handoff even if it has the same parameter ID.
+    balance: Option<crate::automation::Points>,
     /// A knob can return to the old setting before its glide ends.
     /// Only a freshly prepared rack can establish this again.
     steady_scalar: AtomicBool,
@@ -727,6 +781,10 @@ impl Live {
         } else {
             None
         };
+        let balance = (spec.id == "balance"
+            && matches!(spec.params,[p] if p.id=="position")
+            && insert.can_pass_balance_automation())
+        .then(|| insert.moves["position"].clone());
         Self {
             trim,
             spec,
@@ -734,9 +792,10 @@ impl Live {
             steady_scalar: AtomicBool::new(
                 matches!(spec.id, "trim" | "balance")
                     && !insert.bypass
-                    && insert.moves.is_empty()
+                    && (insert.moves.is_empty() || balance.is_some())
                     && insert.suspended.is_empty(),
             ),
+            balance,
             bypass: AtomicBool::new(insert.bypass),
             values: (insert.values(spec).iter())
                 .map(|v| AtomicU32::new(v.to_bits()))
@@ -797,10 +856,26 @@ impl Live {
     }
     /// Whether this setting has stayed unchanged since preparation.
     pub fn fixed_scalar(&self, insert: &Insert) -> bool {
+        self.balance.is_none() && self.unchanged_scalar(insert)
+    }
+    /// Control thread only. Balance reads the delayed Position lane
+    /// sample by sample, with no glide state to copy at entry.
+    pub fn unchanged_scalar_at(&self, insert: &Insert, delay: usize) -> bool {
+        self.input_delay == delay && self.unchanged_scalar(insert)
+    }
+    fn unchanged_scalar(&self, insert: &Insert) -> bool {
         self.steady_scalar.load(Acquire)
             && self.spec.id == insert.plugin
             && !insert.bypass
-            && insert.moves.is_empty()
+            && match &self.balance {
+                Some(points) => {
+                    insert.can_pass_balance_automation()
+                        && Arc::ptr_eq(points, &insert.moves["position"])
+                        && !self.holds(Some(0))
+                        && self.holds(None)
+                }
+                None => insert.moves.is_empty(),
+            }
             && insert.suspended.is_empty()
             && self.values.iter().map(|v| v.load(Relaxed)).eq(self
                 .spec
@@ -817,7 +892,7 @@ impl Live {
         if !own && (!others || self.spec.id != outside::OUTSIDE.id) {
             return;
         }
-        if self.steady_scalar.load(Relaxed) && !self.fixed_scalar(insert) {
+        if self.steady_scalar.load(Relaxed) && !self.unchanged_scalar(insert) {
             self.steady_scalar.store(false, Release);
         }
         self.bypass.store(insert.bypass, Relaxed);
