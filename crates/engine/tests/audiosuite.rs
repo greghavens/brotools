@@ -816,6 +816,30 @@ fn refused_and_cancelled_renders_leave_nothing_behind() {
     let error = run(Path::new(""), &Progress::default()).unwrap_err();
     assert!(error.to_string().contains("Save"));
     assert_eq!(rig.names(), before);
+
+    // The second rebase runs after both prints have reached disk.
+    // An unrepresentable group origin must leave neither print nor folder.
+    let mut later = clip("mono.wav", 100, 100, 100);
+    later.props.ungrouped.push(brotools_engine::ClipGroup {
+        id: 1,
+        start: i64::MIN,
+        frames: 100,
+        cut_from: None,
+        name: String::new(),
+        pass: None,
+    });
+    rig.doc.tracks[0].clips = vec![clip("mono.wav", 0, 0, 100), later];
+    let error = invert()
+        .render_set(
+            &rig.doc,
+            &project,
+            &mut rig.pool,
+            &first(0..200),
+            &Progress::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "clip group exceeds the timeline");
+    assert_eq!(rig.names(), before);
 }
 #[test]
 fn a_preview_sounds_like_the_print() {
