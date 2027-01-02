@@ -869,10 +869,42 @@ fn tracks_bounce_in_every_format() -> Result<()> {
     assert!(
         bounce(&Bounce {
             name: "../x".into(),
-            ..base
+            ..base.clone()
         })
         .is_err()
     );
+    b.doc.tracks.truncate(1);
+    b.doc.tracks[0].inserts = vec![with("trim", &[("gain", 4.)])];
+    for (name, pre, bypass) in [
+        ("Before", true, false),
+        ("After", false, false),
+        ("Dry", true, true),
+    ] {
+        b.doc.grouping.saturation = brotools_engine::saturation::Master {
+            enabled: true,
+            drive: 100,
+            tone: -50,
+            bypass,
+        };
+        b.doc.tracks[0].props.saturation.pre = pre;
+        let expected = b.play(1.)?;
+        let job = Bounce {
+            name: name.into(),
+            depth: Depth::Float,
+            range: Some(0..48_000),
+            ..base.clone()
+        };
+        let files =
+            b.doc
+                .bounce_tracks(&b.project, &mut b.pool, &job, &Reserved::default(), &watch)?;
+        let mut wav = hound::WavReader::open(&files[0])?;
+        let actual = wav
+            .samples::<f32>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        alike(&expected, actual.as_chunks::<2>().0);
+        assert_eq!(b.doc.grouping.saturation.bypass, bypass);
+        assert_eq!(b.doc.tracks[0].props.saturation.pre, pre);
+    }
     Ok(())
 }
 
