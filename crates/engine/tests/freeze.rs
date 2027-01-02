@@ -2074,6 +2074,28 @@ fn committed_bus_keeps_the_common_delay_of_later_clips() -> Result<()> {
                 },
             )?;
         }
+        assert_eq!(b.doc.mixed_offset_buses().contains(&2), a != b_delay);
+        if a != b_delay {
+            let mut nested = b.doc.clone();
+            nested.tracks[0].routing.output = None;
+            nested.tracks[0]
+                .routing
+                .sends
+                .push(send("Submix", 0.5, false));
+            let mut sub = Track::auxiliary("Submix".into());
+            sub.routing.output = Some("Bus".into());
+            nested.tracks.push(sub);
+            assert_eq!(nested.mixed_offset_buses(), BTreeSet::from([2]));
+            nested.tracks[3].props.delay.offset = -a;
+            assert!(nested.mixed_offset_buses().is_empty());
+            nested.tracks[3].props.delay.offset_off = true;
+            assert_eq!(nested.mixed_offset_buses(), BTreeSet::from([2]));
+            nested.tracks[0].props.delay.offset_off = true;
+            assert!(nested.mixed_offset_buses().is_empty());
+            nested.tracks[0].props.delay.offset_off = false;
+            nested.compensate(false);
+            assert!(nested.mixed_offset_buses().is_empty());
+        }
         let live = heard_in_loop(&b)?;
         let whole = b.play(1.2)?;
         let options = Commit {

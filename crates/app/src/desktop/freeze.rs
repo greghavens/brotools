@@ -64,6 +64,8 @@ enum Place {
 pub(super) struct Freezer {
     kinds: Kinds,
     open: Option<Dialog>,
+    pending: Option<Box<OffsetWarning>>,
+    commit_selection: BTreeSet<usize>,
     job: Option<Job>,
     /// The choices of the last dialogs.
     commit: Commit,
@@ -94,6 +96,8 @@ impl Default for Freezer {
         Self {
             kinds: Kinds::ALL,
             open: None,
+            pending: None,
+            commit_selection: BTreeSet::new(),
             job: None,
             commit: Commit {
                 tracks: BTreeSet::new(),
@@ -155,7 +159,7 @@ impl Freezer {
     }
     /// A dialog or a render holds the session.
     pub fn busy(&self) -> bool {
-        self.open.is_some() || self.job.is_some()
+        self.open.is_some() || self.job.is_some() || self.pending.is_some()
     }
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -163,6 +167,17 @@ enum Dialog {
     Commit,
     Bounce,
     Mix,
+}
+enum Operation {
+    Freeze(Vec<(usize, Option<usize>)>),
+    Commit(Commit),
+}
+struct OffsetWarning {
+    operation: Operation,
+    buses: String,
+    path: PathBuf,
+    selection: BTreeSet<usize>,
+    session: Session,
 }
 /// One of the mix sources with the name it is shown under.
 type Source = (MixSource, String);
@@ -442,13 +457,95 @@ impl Studio {
         self.freezer.job.is_some()
     }
     fn begin_freeze(&mut self, tracks: Vec<(usize, Option<usize>)>) -> Result<()> {
-        self.render("Freeze", move |doc, path, pool, reserved, watch| {
-            let files = doc.freeze_tracks(path, pool, &tracks, reserved, watch)?;
-            Ok(Committed {
-                files,
-                ..Default::default()
-            })
-        })
+        self.check_offsets(Operation::Freeze(tracks))
+    }
+    fn check_offsets(&mut self, operation: Operation) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let targets = match &operation {
+            Operation::Freeze(jobs) => jobs.iter().map(|j| j.0).collect(),
+            Operation::Commit(options) => self.with_sides(options.tracks.iter().copied()),
+        };
+        if !targets
+            .iter()
+            .any(|&i| doc.tracks.get(i).is_some_and(|t| t.routing.auxiliary))
+        {
+            return self.start_operation(operation);
+        }
+        let mixed = doc.mixed_offset_buses();
+        let buses = targets
+            .intersection(&mixed)
+            .map(|&i| doc.tracks[i].name.as_str())
+            .collect::<Vec<_>>();
+        if buses.is_empty() {
+            return self.start_operation(operation);
+        }
+        self.freezer.pending = Some(Box::new(OffsetWarning {
+            operation,
+            buses: buses.join(", "),
+            path: self.path.clone(),
+            selection: self.chosen(),
+            session: doc.clone(),
+        }));
+        Ok(())
+    }
+    fn offset_warning(&mut self, ctx: &egui::Context) {
+        let Some(warning) = self.freezer.pending.as_ref() else {
+            return;
+        };
+        let mut cancel = ctx.input(|i| i.key_pressed(Button::Escape));
+        let mut proceed = false;
+        let label = match warning.operation {
+            Operation::Freeze(_) => "Freeze Anyway",
+            Operation::Commit(_) => "Commit Anyway",
+        };
+        egui::Modal::new("mixed render offsets".into()).show(ctx,|ui| {
+            ui.set_width(345.);
+            ui.heading("Different input offsets");
+            ui.label(&warning.buses);
+            let help="These buses mix paths with different track offsets. The printed audio may sound different just after seeking or when a loop repeats. Cancel to keep the buses live.";
+            ui.label(help);
+            ui.horizontal(|ui| {
+                cancel |= ui.button("Cancel").clicked();
+                proceed = ui.button(label).clicked();
+            });
+        });
+        if cancel {
+            self.freezer.pending = None;
+        } else if proceed {
+            let Some(held) = self.freezer.pending.take() else {
+                return;
+            };
+            let range_changed = matches!(&held.operation, Operation::Commit(c) if c.range.is_some() && c.range!=self.time_range());
+            if held.path != self.path
+                || held.selection != self.chosen()
+                || self.doc.as_ref() != Some(&held.session)
+                || range_changed
+            {
+                self.status = "Session or selection changed. Start the render again.".into();
+                return;
+            }
+            if let Err(e) = self.start_operation(held.operation) {
+                self.status = format!("Error · {e}");
+            }
+        }
+    }
+    fn start_operation(&mut self, operation: Operation) -> Result<()> {
+        match operation {
+            Operation::Freeze(tracks) => {
+                self.render("Freeze", move |doc, path, pool, reserved, watch| {
+                    let files = doc.freeze_tracks(path, pool, &tracks, reserved, watch)?;
+                    Ok(Committed {
+                        files,
+                        ..Default::default()
+                    })
+                })
+            }
+            Operation::Commit(options) => {
+                self.render("Commit", move |doc, path, pool, reserved, watch| {
+                    doc.commit_tracks(path, pool, &options, reserved, watch)
+                })
+            }
+        }
     }
     /// Nothing else is under way.
     pub(super) fn may_render(&mut self) -> Result<()> {
@@ -681,6 +778,7 @@ impl Studio {
             self.status = "Error · select a track first".into();
             return;
         }
+        self.freezer.commit_selection = self.chosen();
         let commit = &mut self.freezer.commit;
         (commit.tracks, commit.up_to) = (tracks, up_to);
         self.freezer.edit &= self.time_range().is_some();
@@ -915,6 +1013,9 @@ impl Studio {
         if self.freezer.job.is_some() {
             return self.progress(ctx);
         }
+        if self.freezer.pending.is_some() {
+            return self.offset_warning(ctx);
+        }
         let Some(dialog) = self.freezer.open else {
             return;
         };
@@ -978,9 +1079,11 @@ impl Studio {
             Dialog::Commit => {
                 let mut options = self.freezer.commit.clone();
                 options.range = range.filter(|_| self.freezer.edit);
-                self.render("Commit", move |doc, path, pool, reserved, watch| {
-                    doc.commit_tracks(path, pool, &options, reserved, watch)
-                })
+                if self.freezer.commit_selection != self.chosen() {
+                    Err("Selection changed. Start Commit again.".into())
+                } else {
+                    self.check_offsets(Operation::Commit(options))
+                }
             }
             Dialog::Bounce => {
                 let mut options = self.freezer.bounce.clone();
