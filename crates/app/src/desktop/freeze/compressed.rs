@@ -12,8 +12,45 @@ pub(super) enum CopyFormat {
     Aac,
 }
 
+pub(super) fn artwork(path: &str) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    use zune_jpeg::{
+        JpegDecoder,
+        zune_core::{bytestream::ZCursor, options::DecoderOptions},
+    };
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() || !path.is_file() {
+        return Err("enter the full path of a JPEG cover file".into());
+    }
+    const LIMIT: u64 = 8 << 20;
+    let mut data = Vec::new();
+    std::fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > LIMIT || !data.starts_with(&[255, 216]) || !data.ends_with(&[255, 217]) {
+        return Err("choose a complete JPEG cover up to 8 MiB".into());
+    }
+    let options = DecoderOptions::default()
+        .set_max_width(4096)
+        .set_max_height(4096);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options);
+    decoder
+        .decode()
+        .map_err(|_| "choose a valid JPEG cover up to 4096 by 4096 pixels")?;
+    Ok(Some(data))
+}
+
 impl CopyFormat {
-    fn encode(self, wav: &NewFile, reserved: &Reserved, watch: &Watch) -> Result<NewFile> {
+    fn encode(
+        self,
+        wav: &NewFile,
+        cover: Option<&[u8]>,
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<NewFile> {
         watch.go_on()?;
         let program =
             crate::movie::ffmpeg().ok_or("an audio copy needs a local FFmpeg installation")?;
@@ -36,7 +73,8 @@ impl CopyFormat {
         let folder = tempfile::tempdir_in(path.parent().ok_or("choose a destination")?)?;
         let temp = folder.path().join(format!("audio.{ext}"));
         let title = path.file_stem().unwrap_or_default().to_string_lossy();
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args([
                 "-nostdin",
                 "-nostats",
@@ -50,7 +88,36 @@ impl CopyFormat {
                 "wav",
                 "-i",
             ])
-            .arg(wav.canonicalize()?)
+            .arg(wav.canonicalize()?);
+        if let Some(data) = cover {
+            if self == Self::Vorbis {
+                return Err("JPEG covers require MP3 or AAC".into());
+            }
+            let path = folder.path().join("cover.jpg");
+            std::fs::write(&path, data)?;
+            command
+                .args([
+                    "-protocol_whitelist",
+                    "file",
+                    "-f",
+                    "image2",
+                    "-pattern_type",
+                    "none",
+                    "-c:v",
+                    "mjpeg",
+                    "-i",
+                ])
+                .arg(path.canonicalize()?)
+                .args([
+                    "-map",
+                    "1:v:0",
+                    "-c:v",
+                    "copy",
+                    "-disposition:v",
+                    "attached_pic",
+                ]);
+        }
+        let mut child = command
             .args([
                 "-map",
                 "0:a:0",
@@ -109,12 +176,13 @@ impl CopyFormat {
     pub(super) fn append(
         self,
         files: &mut Vec<NewFile>,
+        cover: Option<&[u8]>,
         reserved: &Reserved,
         watch: &Watch,
     ) -> Result<()> {
         for i in 0..files.len() {
             let copy = self
-                .encode(&files[i], reserved, watch)
+                .encode(&files[i], cover, reserved, watch)
                 .map_err(|e| discard(files, e))?;
             files.push(copy);
         }
