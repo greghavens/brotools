@@ -100,7 +100,7 @@ impl Extension {
                         ));
                     }
                     Block::Notes => {
-                        ui.label(doc.grouping.project_notes.as_ref() as &str);
+                        ui.label(doc.grouping.project_notes.as_ref());
                     }
                     Block::Locations(prefix) => {
                         let mut found = false;
@@ -395,6 +395,15 @@ mod tests {
         gesture(&mut w.studio, "Dock to Edit", None)?;
         assert_eq!(w.studio.panels.floating, [false, false, false]);
         assert_eq!(w.studio.panels.active, Tab::Notes);
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(),br#"{"version":1,"title":"Session cues","blocks":["session","notes",{"locations":""},{"text":"Choose a cue"}]}"#)?;
+        picker::FOLDER.set(Some(Some(file.path().into())));
+        w.studio.panels.load = true;
+        frame(&mut w.studio, vec![]);
+        assert_eq!(w.studio.panels.active, Tab::Custom);
+        gesture(&mut w.studio, "Notes", None)?;
+        gesture(&mut w.studio, "Session cues", None)?;
+        assert_eq!(w.studio.panels.active, Tab::Custom);
         assert_eq!(w.studio.doc, before);
         Ok(())
     }
