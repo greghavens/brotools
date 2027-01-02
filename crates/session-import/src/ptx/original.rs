@@ -568,10 +568,12 @@ impl Original {
                     }
                 }
                 if differs {
-                    layouts.push(Notice::detail(at,&track.name,"Native MIDI clip positions, names or mutes are omitted. Save a native session to keep the clip layout"));
+                    let detail = "Native MIDI clip positions, names and mutes require a native session to retain the edited layout";
+                    layouts.push(Notice::detail(at, &track.name, detail));
                 }
                 if track.props.notes_end != fresh.props.notes_end {
-                    layouts.push(Notice::detail(at,&track.name,"The original MIDI end before clip extensions is omitted. Save a native session to keep it"));
+                    let detail = "The original MIDI end before clip extensions is omitted. Save a native session to keep it";
+                    layouts.push(Notice::detail(at, &track.name, detail));
                 }
             }
         }
