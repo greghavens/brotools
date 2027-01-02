@@ -125,6 +125,106 @@ impl Rig {
     }
 }
 #[test]
+fn time_shift_has_independent_pitch_and_speed_and_coherent_inputs() -> Result<()> {
+    use brotools_engine::{
+        Elastic,
+        audiosuite::{Command, Shift, TimeFit, Treatment},
+    };
+    let job = |frames, shift| {
+        Command::Time(TimeFit {
+            treatment: Treatment::Shift(shift),
+            ..TimeFit::new(frames)
+        })
+        .job()
+    };
+    let mut rig = Rig::new(vec![vec![clip("input.wav", 0, 0, 48000)]]);
+    wav(&rig.dir.path().join("input.wav"), 2, 48000, |i, ch| {
+        let sign = if ch == 0 { 1. } else { -0.5 };
+        sign * (i as f32 * std::f32::consts::TAU * 220. / 48000.).sin() * 0.25
+    });
+    for (mode, cents, frames, expected) in [
+        (Elastic::Polyphonic, 1200, 60000, 440.),
+        (Elastic::Monophonic, -1200, 60000, 110.),
+        (Elastic::Varispeed, 0, 24000, 440.),
+        (Elastic::Rhythmic, 0, 72000, 220.),
+    ] {
+        let shift = Shift {
+            mode,
+            cents,
+            linked: mode != Elastic::Monophonic,
+            ..Shift::default()
+        };
+        let (_, files) = rig.render(&job(frames, shift), 0..48000)?;
+        let (_, data) = read(&files[0]);
+        assert_eq!(data.len(), frames as usize * 2);
+        let mid = data
+            .chunks_exact(2)
+            .skip(3000)
+            .take(frames as usize - 6000)
+            .map(|f| f[0])
+            .collect::<Vec<_>>();
+        let cycles = mid.windows(2).filter(|p| p[0] <= 0. && p[1] > 0.).count();
+        let hz = cycles as f64 * 48000. / mid.len() as f64;
+        assert!((hz - expected).abs() < 3., "{mode:?} {hz}");
+        if shift.linked {
+            assert!(
+                data.chunks_exact(2)
+                    .all(|p| (p[0] + 2. * p[1]).abs() < 1e-5)
+            );
+        }
+    }
+    let mut hits = Rig::new(vec![vec![clip("hits.wav", 0, 0, 24000)]]);
+    wav(&hits.dir.path().join("hits.wav"), 1, 24000, |i, _| {
+        if matches!(i, 6000 | 14200) { 1. } else { 0. }
+    });
+    let shift = Shift {
+        mode: Elastic::Rhythmic,
+        decay: 1,
+        ..Shift::default()
+    };
+    let (_, files) = hits.render(&job(36000, shift), 0..24000)?;
+    let (_, data) = read(&files[0]);
+    assert_eq!((data[9000], data[21300]), (1., 1.));
+    let mut many = Rig::new(vec![vec![clip("mono.wav", 0, 0, 4800)]; 48]);
+    let linked = job(
+        6500,
+        Shift {
+            follow: true,
+            ..Shift::default()
+        },
+    );
+    let (_, files) = many.render(&linked, 0..4800)?;
+    assert_eq!(files.len(), 48);
+    let reference = read(&files[0]).1;
+    assert!(files.iter().all(|file| read(file).1 == reference));
+    let folder = tempfile::tempdir_in(many.dir.path())?;
+    let target = Target {
+        tracks: (0..48).collect(),
+        ..first(0..4800)
+    };
+    let preview = linked.preview(
+        &many.doc,
+        &many.project(),
+        &mut many.pool,
+        &target,
+        folder.path(),
+        &Progress::default(),
+    )?;
+    assert_eq!(many.play(&preview).len(), 6500);
+    assert_eq!(
+        read(&many.dir.path().join(&preview.tracks[0].clips[0].media)).1,
+        reference
+    );
+    let mut extra = many.doc.tracks[0].clone();
+    extra.name = "Extra".into();
+    many.doc.tracks.push(extra);
+    let before = many.names();
+    let err = many.render(&linked, 0..4800).unwrap_err().to_string();
+    assert!(err.contains("48 input"), "{err}");
+    assert_eq!(many.names(), before);
+    Ok(())
+}
+#[test]
 fn legacy_pitch_selects_corrected_or_tape_duration() -> Result<()> {
     use brotools_engine::audiosuite::{Command, TimeFit};
     let mut rig = Rig::new(vec![vec![clip("voice.wav", 0, 0, 48000)]]);
