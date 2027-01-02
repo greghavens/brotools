@@ -71,6 +71,7 @@ impl Mob {
 enum Channels {
     Whole,
     Stereo,
+    Reversed,
     Side(u8),
 }
 
@@ -93,6 +94,15 @@ impl Channels {
                         other => other,
                     });
                 }
+                [right, left]
+                    if u32::from_le_bytes(*right) == 2 && u32::from_le_bytes(*left) == 1 =>
+                {
+                    return Ok(match self {
+                        Self::Whole | Self::Stereo => Self::Reversed,
+                        Self::Reversed => Self::Stereo,
+                        Self::Side(side) => Self::Side(1 - side),
+                    });
+                }
                 [id] if matches!(self, Self::Whole) => match u32::from_le_bytes(*id) {
                     1 => return Ok(Self::Side(0)),
                     2 => return Ok(Self::Side(1)),
@@ -104,12 +114,12 @@ impl Channels {
         Err("unsupported or inconsistent AAF channel selection".into())
     }
 
-    fn select(self, width: u16) -> Result<Option<u8>> {
+    fn select(&self, width: u16) -> Result<Option<u8>> {
         match self {
             Self::Whole => Ok(None),
             _ if width != 2 => Err("AAF channel selection requires stereo media".into()),
-            Self::Stereo => Ok(None),
-            Self::Side(side) => Ok(Some(side)),
+            Self::Stereo | Self::Reversed => Ok(None),
+            Self::Side(side) => Ok(Some(*side)),
         }
     }
 }
@@ -327,6 +337,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
         origins: BTreeMap::new(),
     };
     let mut resolved = BTreeMap::new();
+    let mut reversed = BTreeMap::new();
     let mut used = BTreeSet::new();
     let mut tracks = vec![];
     let mut rate = None;
@@ -403,8 +414,20 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                         index
                     }
                 };
+                let channel = channels.select(files.assets[index].channels)?;
+                let index = if matches!(channels, Channels::Reversed) {
+                    match reversed.entry(index) {
+                        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let new = files.swapped(index)?;
+                            warnings.push(format!("Reversed stereo channels in {}. Original retained beside the swapped WAV.",files.assets[new].path.display()));
+                            *entry.insert(new)
+                        }
+                    }
+                } else {
+                    index
+                };
                 let asset = &files.assets[index];
-                let channel = channels.select(asset.channels)?;
                 has_mono |= asset.channels == 1 || channel.is_some();
                 if frames == 0 || offset.checked_add(frames).is_none_or(|n| n > asset.frames) {
                     return Err("AAF clip outside audio data".into());
