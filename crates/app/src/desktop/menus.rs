@@ -199,6 +199,7 @@ impl Studio {
                             (&mut show.more_sends, "Sends F-J"),
                             (&mut show.io, "I/O"),
                             (&mut show.delays, "Delay Compensation"),
+                            (&mut show.saturation, "Mixer Saturation"),
                             (&mut show.faders, "Meters and Faders"),
                         ],
                     );
