@@ -797,8 +797,8 @@ impl Session {
 }
 impl crate::Player {
     /// On the control thread, select one unchanged read-mode Trim on a
-    /// longest path. Any downstream delay would already contain gain
-    /// processed by the new player before its smoothing state arrives.
+    /// longest path. A downstream delay could already contain audio
+    /// processed before the replacement inherits the original read tick.
     pub fn plan_trim_handoff(
         &mut self,
         old: &Arc<plugins::Live>,
@@ -823,7 +823,7 @@ impl crate::Player {
             || graph.late.get(track) != Some(&graph.latency)
             || graph.nodes[track].saturation.is_some()
             || graph.nodes[track].master.is_none()
-            || !live.same_trim_gain(old, slot, graph.latency)
+            || !live.same_trim_automation(old, slot, graph.latency)
         {
             return false;
         }

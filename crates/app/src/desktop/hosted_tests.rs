@@ -1098,6 +1098,7 @@ fn hosted_peer_keeps_its_inverted_trim_during_edits() -> Result<()> {
 fn moving_trim_follows_the_uninterrupted_gain_on_a_longest_hosted_peer() -> Result<()> {
     verify_hosted_pair(&[2, 1], 0, false, Peer::Moving)?;
     verify_hosted_pair(&[2, 1], 1, false, Peer::Seeking)?;
+    verify_hosted_pair(&[2, 1], 1, true, Peer::Switches)?;
     verify_hosted_pair(&[2, 1], 1, true, Peer::Moving)
 }
 #[derive(PartialEq)]
@@ -1105,6 +1106,7 @@ enum Peer {
     Plain,
     Static,
     Moving,
+    Switches,
     Seeking,
 }
 fn verify_hosted_pair(
@@ -1116,7 +1118,8 @@ fn verify_hosted_pair(
     let peer_trim = peer != Peer::Plain;
     const SEEK: usize = 25_889;
     let seeking = peer == Peer::Seeking;
-    let moving = peer == Peer::Moving || seeking;
+    let switches = peer == Peer::Switches || seeking;
+    let moving = peer == Peer::Moving || switches;
     const SHIFT: usize = 317;
     let count = counts[target];
     use crate::desktop::plugins::Change;
@@ -1167,6 +1170,19 @@ fn verify_hosted_pair(
                     })
                     .collect::<Vec<_>>();
                 trim.moves.insert("gain".into(), points.into());
+                if switches {
+                    // Between the old and the incoming 32-frame read ticks.
+                    for (control, period) in [("invert", 64), ("mute", 96)] {
+                        let points = (0..4096)
+                            .map(|n| brotools_engine::GainPoint {
+                                frame: n * period + 7,
+                                gain: if n % 2 == 0 { 1. } else { 0. },
+                                step: true,
+                            })
+                            .collect::<Vec<_>>();
+                        trim.moves.insert(control.into(), points.into());
+                    }
+                }
             }
             doc.tracks[peer].inserts.push(trim);
             Ok([peer].into())
@@ -1179,6 +1195,16 @@ fn verify_hosted_pair(
         for (track, &slots) in reference.tracks.iter_mut().zip(counts) {
             track.inserts.drain(..slots);
             track.gain *= 0.5f32.powi(slots as i32);
+        }
+        if switches {
+            // The drained prefix contains only half-level hosted clients.
+            let tail = &reference.tracks[1 - target].inserts;
+            assert_eq!(tail.len(), 1);
+            assert_eq!(tail[0].plugin, "trim");
+            assert_eq!(tail[0].moves.len(), 3);
+            for id in ["gain", "invert", "mute"] {
+                assert!(!tail[0].moves[id].is_empty());
+            }
         }
         let mut player = reference.prepare(&desk.studio.path)?;
         let mut frames = vec![[0.; 2]; RATE as usize * 5];
@@ -1246,6 +1272,7 @@ fn verify_hosted_pair(
         for fail in [
             "changed",
             "suspended",
+            "range",
             "bypass",
             "off",
             "writing",
@@ -1259,9 +1286,8 @@ fn verify_hosted_pair(
                 "suspended" => {
                     trim.suspended.insert("gain".into());
                 }
-                "bypass" => {
-                    trim.moves
-                        .insert("bypass".into(), trim.moves["gain"].clone());
+                "bypass" | "range" => {
+                    trim.moves.insert(fail.into(), trim.moves["gain"].clone());
                 }
                 "off" => track.props.automation.mode = brotools_engine::AutomationMode::Off,
                 "writing" => track.props.automation.mode = brotools_engine::AutomationMode::Touch,
@@ -1289,7 +1315,7 @@ fn verify_hosted_pair(
             .params
             .clear();
         assert!(desk.studio.hosted_edit(&changed).is_none());
-        // Keep the peer identical in both mixes. Only one static Trim
+        // Keep the peer identical in both mixes. Only one Trim
         // after a nonempty hosted prefix is eligible.
         let original = desk.studio.doc.clone().unwrap();
         let slots = &original.tracks[peer].inserts;

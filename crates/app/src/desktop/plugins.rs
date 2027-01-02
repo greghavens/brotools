@@ -19,21 +19,14 @@ pub(super) struct HostedEdit {
 impl HostedEdit {
     // The longer path can hide latency added to or removed from the
     // shorter one. Check both ends of the edit independently.
-    fn suffix(inserts: &[Insert], name: &str, rate: u32, allow_gain: bool) -> bool {
+    fn suffix(inserts: &[Insert], name: &str, rate: u32, allow_trim: bool) -> bool {
         match inserts {
             [] => true,
             [effect] => {
                 effect.role() == Some(brotools_engine::plugins::Role::Audio)
                     && !effect.bypass
                     && (effect.moves.is_empty()
-                        || (allow_gain
-                            && effect.plugin == "trim"
-                            && effect.suspended.is_empty()
-                            && effect.moves.len() == 1
-                            && effect
-                                .moves
-                                .get("gain")
-                                .is_some_and(|points| !points.is_empty())))
+                        || (allow_trim && effect.can_pass_trim_automation()))
                     && effect.key.is_none()
                     && effect.foreign.is_none()
                     && effect.hardware.is_none()
@@ -826,8 +819,8 @@ impl Studio {
             }
             let delay = chain.retain(plugs, prefix)?;
             if same {
-                // Only Trim has no audio history to rebuild. Its gain
-                // smoothing still has to follow the running player.
+                // Trim has no audio history to rebuild. Its gain smoothing
+                // and automated switches still follow the running player.
                 if old.first().is_some_and(|i| i.plugin != "trim") {
                     return None;
                 }
