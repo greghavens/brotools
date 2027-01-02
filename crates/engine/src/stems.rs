@@ -33,6 +33,9 @@ impl Session {
         let (kind, wide) = match source {
             MixSource::Output(i) => ("output", self.outputs[i].wide),
             MixSource::Bus(i) => ("bus", self.tracks[i].routing.wide),
+            MixSource::OutputSpeaker(..) | MixSource::BusSpeaker(..) => {
+                return Err("select the complete bus or output for a stem session".into());
+            }
             MixSource::Master => unreachable!(),
         };
         let mut indices = Vec::new();
