@@ -11,9 +11,16 @@ use std::{
 /// The clip that each track played there, and the one that plays it with the
 /// take in it, or why there is none.
 pub(super) type Woven = BTreeMap<usize, (Clip, std::result::Result<(Clip, Made), String>)>;
+/// The audible channel layout, established by the recording worker.
+#[derive(Clone, Copy)]
+enum Layout {
+    Mono,
+    Stereo,
+}
 /// Files of ours that go again, unless a clip got them.
 #[derive(Default)]
 pub(super) struct Made {
+    layout: Option<Layout>,
     pub(super) files: Vec<NewFile>,
     pub used: Cell<bool>,
     pub originals: Vec<NewFile>,
@@ -48,13 +55,10 @@ impl Drop for Made {
 pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven) {
     let mut changes = BTreeMap::new();
     for i in inside {
-        let Some((old, Ok((new, _)))) = woven.get(i) else {
+        let Some((old, Ok((new, made)))) = woven.get(i) else {
             continue;
         };
-        let replacement = (old.props.channel.is_none()
-            && new.props.channel.is_none()
-            && old.right.is_some() == new.right.is_some())
-        .then_some((old, new));
+        let replacement = made.layout.map(|layout| (old, new, layout));
         changes
             .entry(&old.media)
             .and_modify(|v| *v = None)
@@ -66,12 +70,11 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
         .filter(|t| t.frozen.is_none())
         .flat_map(|t| &mut t.clips);
     for c in clips.chain(&mut doc.loose) {
-        let Some(Some((old, new))) = changes.get(&c.media) else {
+        let Some(Some((old, new, layout))) = changes.get(&c.media) else {
             continue;
         };
         if c.props.lock.edit
-            || c.props.channel.is_some()
-            || c.props.warp.is_some()
+            || c.props.lock.time
             || c.props.notes.is_some()
             || !c.props.groups.is_empty()
             || c.sha256 != old.sha256
@@ -79,9 +82,47 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
         {
             continue;
         }
-        c.media.clone_from(&new.media);
-        c.sha256.clone_from(&new.sha256);
-        c.right.clone_from(&new.right);
+        let mut channel = None;
+        let mut right = new.right.as_ref();
+        let mut media = &new.media;
+        let mut hash = &new.sha256;
+        match (layout, old.props.channel, c.props.channel) {
+            // A printed extract now has a mono file of its own.
+            (Layout::Mono, a, b) if a == b => {}
+            (Layout::Stereo, None, None) => {}
+            (Layout::Stereo, None, Some(side @ (0 | 1))) if old.right.is_none() => {
+                if let Some(other) = right.take() {
+                    if side == 1 {
+                        media = &other.media;
+                        hash = &other.sha256;
+                    }
+                } else {
+                    channel = Some(side);
+                }
+            }
+            _ => continue,
+        }
+        if let Some(warp) = &mut c.props.warp {
+            // Only a live, single-source map can keep using the same
+            // recording coordinates without creating a new render.
+            if warp.live.is_none()
+                || !warp.cuts.is_empty()
+                || c.props.channel.is_some()
+                || warp.media != c.media
+                || warp.sha256 != c.sha256
+                || warp.right != c.right
+                || c.right.is_some()
+                || right.is_some()
+            {
+                continue;
+            }
+            warp.media.clone_from(media);
+            warp.sha256.clone_from(hash);
+        }
+        c.media.clone_from(media);
+        c.sha256.clone_from(hash);
+        c.props.channel = channel;
+        c.right = right.cloned();
     }
 }
 fn end(c: &Clip) -> u64 {
@@ -271,7 +312,16 @@ pub(super) fn weave(
     drop(out);
     // It begins when the old recording did.
     let time = brotools_engine::time_reference(&root.join(&old.media));
-    let mut made = Made::default();
+    let mut made = Made {
+        layout: match (before.wide(), split || channels == 2) {
+            (false, false) => Some(Layout::Mono),
+            (true, true) => Some(Layout::Stereo),
+            _ => None,
+        },
+        files: Vec::new(),
+        used: Cell::new(false),
+        originals: Vec::new(),
+    };
     for (path, temp) in paths.iter().zip(temps) {
         if let Ok(Some(time)) = time {
             brotools_engine::stamp(temp.as_file(), time)?;

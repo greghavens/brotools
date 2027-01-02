@@ -314,6 +314,7 @@ fn a_selection_sets_the_range_and_a_second_take_replaces_only_that() -> Result<(
 }
 #[test]
 fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()> {
+    follow_recordings()?;
     let mut desk = Desk::new()?;
     // One mono track, and a stereo one with a file for each side.
     desk.studio.doc.as_mut().unwrap().split_stereo = true;
@@ -399,6 +400,86 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
         panic!("one clip")
     };
     assert_eq!((clip.start, clip.frames), (3000, first[0].frames + 2000));
+    Ok(())
+}
+fn follow_recordings() -> Result<()> {
+    use brotools_engine::{Elastic, WarpEdit};
+    let mut desk = Desk::new()?;
+    desk.arm(&[1, 3]);
+    desk.record()?;
+    desk.step(80);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let mono = desk.clips(1)[0].clone();
+    let pair = desk.clips(3)[0].clone();
+    assert!(pair.right.is_none());
+    let original = desk.audio(&pair);
+    let [left, right] = [0, 1].map(|side| {
+        let mut c = pair.clone();
+        c.props.channel = Some(side);
+        c
+    });
+    let mut doc = desk.studio.doc.clone().unwrap();
+    doc.split_stereo = true;
+    doc.tracks[2].clips = vec![mono.clone()];
+    doc.set_elastic(&[2].into(), Some(Elastic::Monophonic))?;
+    doc.stretch_live(&[2].into(), true)?;
+    let files = doc.warp_clips(
+        &desk.studio.path,
+        &mut Default::default(),
+        &[((2, 0), WarpEdit::Tune(100, mono.frames))],
+        &Default::default(),
+        &Default::default(),
+    )?;
+    assert!(files.is_empty());
+    let elastic = doc.tracks[2].clips[0].stretched().unwrap();
+    doc.loose = vec![pair.clone(), left.clone(), right.clone()];
+    desk.studio.refresh(
+        doc.clone(),
+        desk.studio.path.clone(),
+        desk.studio.pool.clone(),
+    )?;
+    let before = desk.studio.doc.clone();
+    desk.studio.tape.mode = live::Mode::Destructive;
+    desk.studio.tape.follow_destructive = true;
+    desk.studio.span = Some(tools::Span::over(1..=1, &(3000..9000)));
+    desk.record()?;
+    desk.land();
+    let now = desk.studio.doc.as_ref().unwrap();
+    let wide = &desk.clips(3)[0];
+    let r = wide.right.as_ref().unwrap();
+    assert_eq!(now.loose[0].right, wide.right);
+    assert_eq!(now.loose[1].media, wide.media);
+    assert_eq!(now.loose[2].media, r.media);
+    assert_eq!(now.loose[2].sha256, r.sha256);
+    assert!(now.loose[..3].iter().all(|c| c.props.channel.is_none()));
+    let warp = &desk.clips(2)[0];
+    assert_eq!(warp.stretched(), Some(elastic));
+    assert_eq!(warp.media, desk.clips(1)[0].media);
+    assert_ne!(warp.media, mono.media);
+    assert_eq!(warp.props.warp.as_ref().unwrap().media, warp.media);
+    assert_eq!(warp.props.warp.as_ref().unwrap().sha256, warp.sha256);
+    let save = desk.dir.path().join("Follow.brotools");
+    now.save_new(&save)?;
+    assert_eq!(Session::load(&save)?, *now);
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!(desk.studio.doc, before);
+    // Recording over one mono extract must not replace its sibling or parent.
+    desk.arm(&[3]);
+    doc.tracks[1].clips = vec![right.clone()];
+    desk.studio
+        .refresh(doc, desk.studio.path.clone(), desk.studio.pool.clone())?;
+    desk.studio.span = Some(tools::Span::over(1..=1, &(3000..9000)));
+    desk.record()?;
+    desk.land();
+    let now = desk.studio.doc.as_ref().unwrap();
+    assert_eq!(now.loose[0], pair);
+    assert_eq!(now.loose[1], left);
+    assert_eq!(now.loose[2].media, desk.clips(1)[0].media);
+    assert!(now.loose[2].props.channel.is_none());
+    let sound = desk.audio(&now.loose[2]);
+    assert_eq!(sound[1000], original[2001]);
+    assert_eq!(desk.audio(&pair), original);
     Ok(())
 }
 #[test]
