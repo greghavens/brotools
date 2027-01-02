@@ -360,6 +360,9 @@ impl Insert {
     }
     /// Another control has taken the place of this one for now.
     pub fn rests(&self, p: &Param) -> bool {
+        if self.plugin == "adjuster" && p.id.starts_with("r_") {
+            return self.params.get("split").is_none_or(|v| *v <= 0.5);
+        }
         let own = match self.plugin.as_str() {
             "autopan" => p.id == "tempo",
             "moddelay" => matches!(p.id, "l_delay" | "r_delay"),

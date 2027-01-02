@@ -524,12 +524,14 @@
 <h3 id="bro-time-adjuster"><a href="#bro-time-adjuster">Bro Time Adjuster</a></h3>
 <figure class="shot small"><img src="img/plugin-bro-time-adjuster-1200.webp" srcset="img/plugin-bro-time-adjuster-600.webp 600w, img/plugin-bro-time-adjuster-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="620" alt="Bro Time Adjuster with a delay of 280 samples." loading="lazy"></figure>
 <p>Moves a track later by whole samples, up to 8,192, to line up microphones. <strong>Delay compensation</strong> does not take this delay back. It also has gain and polarity.</p>
+<p>By default both channels use the left controls. Turn on <strong>Separate right</strong> to set the delay, gain and polarity of the right channel independently. Turning it off keeps those settings for the next time.</p>
 <p><strong>Try it:</strong> Sound takes about 140 samples for one meter at 48 kHz. If the close microphone stands two meters nearer to the amp than the room microphone, delay the close one by 280 samples.</p>
 <p>In imported PTX sessions, this plug-in substitutes for Time Adjuster.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
-<tr><th scope="row">Delay</th><td>0 to 8,192 samples</td><td>0 samples</td></tr>
-<tr><th scope="row">Gain</th><td>−24 to 24 dB</td><td>0 dB</td></tr>
-<tr><th scope="row">Invert polarity</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Left and right delay</th><td>0 to 8,192 samples</td><td>0 samples</td></tr>
+<tr><th scope="row">Left and right gain</th><td>−24 to 24 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Left and right invert polarity</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Separate right</th><td>Off, On</td><td>Off</td></tr>
 </tbody></table>
 </section>
 <h2 id="modulation">Modulation</h2>
