@@ -1130,6 +1130,9 @@ impl Studio {
                 .ok_or("clips are too long to copy together")?;
             clips.push(clip);
         }
+        if clips.len() != rows.len() {
+            return Err("the selected Clip List rows changed. Select the audio clips again".into());
+        }
         self.ask_midi_for(clips);
         Ok(())
     }
@@ -1137,8 +1140,17 @@ impl Studio {
         if self.doc.is_none() {
             return;
         }
+        // A refresh can remove stale rows. A MIDI copy must include every
+        // explicit selection, even if only some remain visible after refresh.
+        let requested = (what == Do::CopyMidi && !self.clip_list.chosen.is_empty())
+            .then(|| self.clip_list.chosen.clone());
         self.clip_list.look_again();
         let rows = self.listed_rows();
+        if requested.is_some_and(|was| was != rows) {
+            self.status =
+                "Error · the selected Clip List rows changed. Select the audio clips again".into();
+            return;
+        }
         let bin = &mut self.clip_list;
         match what {
             Do::CopyMidi => {
