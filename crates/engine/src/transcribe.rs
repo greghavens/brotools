@@ -165,13 +165,18 @@ impl Session {
             mode,
             watch,
         };
+        // A format-zero sequence can only have one track. Refuse malformed
+        // clocks before promoting it to a shared format-one timeline.
+        Score::compile(self)?;
         let before = self.clone();
         self.staged(|doc| {
             let count = doc.tracks.len();
             let mut names = doc.names();
             let mut anchors = Vec::new();
             let ppq = doc.ppq().unwrap_or(480);
-            for midi in doc.tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
+            if let Some(midi) = doc.tracks.iter_mut().find_map(|t| t.midi.as_mut())
+                && midi.format == 0
+            {
                 midi.format = 1;
             }
             let mut total = 0;
