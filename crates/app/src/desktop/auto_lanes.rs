@@ -677,6 +677,28 @@ fn paint(
             false if over => C::WHITE,
             false => tracks::color(sight.doc, i),
         };
+        let visible = lane.intersect(p.clip_rect());
+        if visible.is_positive() && trace.trim_levels((sight.frame)(visible.left())).is_some() {
+            let mut paths = [vec![], vec![]];
+            let samples = (visible.width().ceil() as usize).clamp(1, 8192);
+            for i in 0..=samples {
+                let x = egui::lerp(visible.x_range(), i as f32 / samples as f32);
+                if let Some(parts) = trace.trim_levels((sight.frame)(x)) {
+                    for (path, part) in paths.iter_mut().zip(parts) {
+                        path.push(pos2(x, y(part)));
+                    }
+                }
+            }
+            let colors = [C::from_rgb(240, 184, 68), C::from_rgb(86, 217, 236)];
+            for (path, color) in paths.into_iter().zip(colors) {
+                let ink = if still {
+                    color.gamma_multiply(0.48)
+                } else {
+                    color
+                };
+                p.add(egui::Shape::line(path, Stroke::new(1., ink)));
+            }
+        }
         let (line, dots) = drawn(trace, lane, sight.x, sight.frame);
         p.add(egui::Shape::line(line, Stroke::new(1.5_f32, ink)));
         for dot in dots {
