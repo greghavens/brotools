@@ -16,6 +16,11 @@ pub(super) struct HostedAppend {
     first: Arc<brotools_hosting::Status>,
 }
 impl HostedAppend {
+    fn healthy(client: &brotools_hosting::Status) -> bool {
+        client.state() == brotools_hosting::State::Running
+            && client.missed() == 0
+            && client.restarts() == 0
+    }
     pub(super) fn independent(&self, player: &Player) -> bool {
         use brotools_engine::plugins::Host;
         // Hosting::far allocates independent rings and a keeper for a
@@ -27,11 +32,8 @@ impl HostedAppend {
         };
         Arc::ptr_eq(first, &self.first)
             && !Arc::ptr_eq(first, second)
-            && clients.iter().all(|s| {
-                s.state() == brotools_hosting::State::Running
-                    && s.missed() == 0
-                    && s.restarts() == 0
-            })
+            && first.is_processing()
+            && clients.iter().all(|s| Self::healthy(s))
             && player.latency() == self.host.latency()
             && !self.host.is_shown()
             && !self.host.is_outdated()
@@ -736,6 +738,9 @@ impl Studio {
         let [first] = clients.as_slice() else {
             return None;
         };
+        if !first.is_processing() || !HostedAppend::healthy(first) {
+            return None;
+        }
         Some(HostedAppend {
             host,
             first: first.clone(),
