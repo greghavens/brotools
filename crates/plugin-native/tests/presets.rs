@@ -168,7 +168,7 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
         limit: Duration::from_secs(20),
     };
     let list = scan.run(Which::New, |_, _, _| true)?;
-    let hosts = Arc::new(Plugs::new(helper, list.clone()));
+    let hosts = Arc::new(Plugs::new(helper.clone(), list.clone()));
 
     let new = |format: &str, id: &str| Foreign {
         format: format.into(),
@@ -206,16 +206,13 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
         .ok_or("missing local preset")?;
     let local = soft.remove(local);
     let state = local.state.ok_or("missing file state")?;
-    let path = wave.canonicalize()?;
-    let payload =
-        std::ffi::CString::new(path.to_str().ok_or("non-UTF8 fixture")?)?.into_bytes_with_nul();
-    let mut end = b"http://lv2plug.in/ns/ext/atom#Path".to_vec();
-    end.extend(4u32.to_le_bytes());
-    end.extend(1u32.to_le_bytes()); // POD, not portable.
-    end.extend((payload.len() as u32).to_le_bytes());
-    end.extend(payload);
-    assert!(state.0.windows(end.len()).any(|w| w == end));
-    unit.state = Some(state);
+    let relative = b"presets/Data/sine table.bin";
+    assert!(state.0.starts_with(b"LV2\x02"));
+    assert!(state.0.windows(relative.len()).any(|w| w == relative));
+    let absolute = wave.canonicalize()?;
+    let old = absolute.to_str().ok_or("non-UTF8 fixture")?.as_bytes();
+    assert!(!state.0.windows(old.len()).any(|w| w == old));
+    unit.state = Some(state.clone());
     // The helper restores the mixed state and this fixture reads its float.
     assert!(
         hosts
@@ -239,6 +236,29 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
         assert!(after.0.ends_with(&half.to_le_bytes()));
     }
 
+    // Rescan just this installation in its new home. The old tree is gone.
+    let moved = target.path().join("New installation");
+    std::fs::create_dir(&moved)?;
+    std::fs::rename(
+        target.path().join("Plug-ins/Soft.lv2"),
+        moved.join("Soft.lv2"),
+    )?;
+    let scan = Scan {
+        helper: &helper,
+        folders: std::slice::from_ref(&moved),
+        store: &target.path().join("moved.json"),
+        limit: Duration::from_secs(20),
+    };
+    let other = scan.run(Which::New, |_, _, _| true)?;
+    let relocated = Plugs::new(helper, other);
+    unit.state = Some(state);
+    unit.values = Default::default();
+    assert!(
+        relocated
+            .whole(&unit, 48_000, false)?
+            .0
+            .ends_with(&3f32.to_le_bytes())
+    );
     // What was set since its last state is in the file as well.
     dim.values = [(7, 0.25)].into();
     let state = hosts.whole(&dim, 48_000, false)?;

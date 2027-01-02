@@ -17,7 +17,7 @@ use brotools_hosting::{
     wire::{self, BLOCK, HandMove, KNOBS, Knob, LATEST, Pane, Places, STATE, Saved, Show, Spot},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -30,6 +30,12 @@ use std::{
 /// Ahead of a state, with its version. Then come the length of the rest and its number,
 /// how many controls and values there are, and these.
 const HEAD: &[u8; 4] = b"LV2\x01";
+/// Version two adds a storage tag before each property's data. A referenced
+/// asset replaces its absolute path on disk only. The plug-in sees normal POD.
+const REFERENCES: &[u8; 4] = b"LV2\x02";
+const PATH: &str = "http://lv2plug.in/ns/ext/atom#Path";
+/// Property key -> (path passed to the plug-in, verified bundle reference).
+type Assets = BTreeMap<String, (Vec<u8>, Vec<u8>)>;
 /// How long one is heard that rings on without telling for how long.
 const RINGS: u32 = 10;
 /// A hand that does not move for so long has let go, if nobody tells.
@@ -56,9 +62,18 @@ pub(super) fn list(bundle: &Path) -> Result<Vec<Found>> {
 }
 
 pub(super) fn presets(folder: &Path, uri: &str) -> Result<Vec<brotools_hosting::presets::Preset>> {
+    let mut budget = lv2::AssetBudget::default();
     lv2::presets_with_state(folder, uri, |properties| {
         properties.iter().try_for_each(check).ok()?;
-        let bytes = write(&(vec![], properties));
+        let mut assets = Assets::new();
+        for (key, kind, _, value) in &properties {
+            if kind == PATH
+                && let Some(reference) = budget.capture(folder, value).ok()?
+            {
+                assets.insert(key.clone(), (value.clone(), reference));
+            }
+        }
+        let bytes = write(&(vec![], properties), &assets);
         Some(brotools_hosting::presets::State(bytes.into()))
     })
 }
@@ -74,31 +89,45 @@ fn take<'a>(from: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 /// The controls by their symbols, and what the plug-in has said.
 type State = (Vec<(String, f32)>, Vec<Property>);
-fn write((controls, own): &State) -> Vec<u8> {
+fn write((controls, own): &State, assets: &Assets) -> Vec<u8> {
+    // Only keep a reference while that exact path is returned for that key.
+    // A plug-in can drop the property or choose a different file at any time.
+    let reference = |(key, kind, _, data): &Property| {
+        let (absolute, saved) = assets.get(key)?;
+        (kind == PATH && data == absolute).then_some(saved)
+    };
+    let tagged = own.iter().any(|p| reference(p).is_some());
+    let header = if tagged { REFERENCES } else { HEAD };
     let counts = [controls.len(), own.len()].map(|n| (n as u32).to_le_bytes());
     let mut all = counts.concat();
     for (symbol, value) in controls {
         put(&mut all, symbol.as_bytes());
         put(&mut all, &value.to_le_bytes());
     }
-    for (key, kind, flags, bytes) in own {
+    for property @ (key, kind, flags, bytes) in own {
         put(&mut all, key.as_bytes());
         put(&mut all, kind.as_bytes());
         put(&mut all, &flags.to_le_bytes());
-        put(&mut all, bytes);
+        let saved = reference(property);
+        if tagged {
+            all.extend(u32::from(saved.is_some()).to_le_bytes());
+        }
+        put(&mut all, saved.unwrap_or(bytes));
     }
     let long = (all.len() as u32).to_le_bytes();
     let mark = lv2::number(&all).to_le_bytes();
-    [&HEAD[..], &long, &mark, &all].concat()
+    [&header[..], &long, &mark, &all].concat()
 }
 /// None unless all of it is there and makes sense.
-fn read(all: &[u8]) -> Option<State> {
+fn read(all: &[u8]) -> Option<(State, BTreeSet<String>)> {
     let next = |all: &mut &[u8]| {
         let (own, rest) = all.split_first_chunk::<4>()?;
         *all = rest;
         Some(u32::from_le_bytes(*own))
     };
-    let mut all = all.strip_prefix(HEAD)?;
+    let tagged = all.starts_with(REFERENCES);
+    let mut all = all.strip_prefix(if tagged { REFERENCES } else { HEAD })?;
+    let mut references = BTreeSet::new();
     let (long, mark) = (next(&mut all)?, next(&mut all)?);
     if (long as usize, mark) != (all.len(), lv2::number(all)) {
         return None;
@@ -119,13 +148,42 @@ fn read(all: &[u8]) -> Option<State> {
     for _ in 0..own {
         let names = (text(&mut all)?, text(&mut all)?);
         let flags = u32::from_le_bytes(four(&mut all)?);
+        if tagged {
+            match next(&mut all)? {
+                0 => {}
+                1 if names.1 == PATH => {
+                    references.insert(names.0.clone());
+                }
+                _ => return None,
+            }
+        }
         let one = (names.0, names.1, flags, take(&mut all)?.into());
         if check(&one).is_err() || !seen.insert(one.0.clone()) {
             return None;
         }
         state.1.push(one);
     }
-    all.is_empty().then_some(state)
+    (all.is_empty() && tagged != references.is_empty()).then_some((state, references))
+}
+
+fn restore_state(folder: &Path, bytes: &[u8]) -> Result<(State, Assets)> {
+    let (mut state, references) = read(bytes).ok_or("its state is damaged or not one of LV2")?;
+    let mut assets = Assets::new();
+    let mut budget = lv2::AssetBudget::default();
+    let mut remaining = STATE
+        .checked_sub(bytes.len())
+        .ok_or("its state is too large")?;
+    for (key, _, _, data) in &mut state.1 {
+        if references.contains(key) {
+            let absolute = budget.resolve(folder, data)?;
+            remaining = (remaining + data.len())
+                .checked_sub(absolute.len())
+                .ok_or("LV2 asset paths exceed the state limit")?;
+            let saved = std::mem::replace(data, absolute);
+            assets.insert(key.clone(), (data.clone(), saved));
+        }
+    }
+    Ok((state, assets))
 }
 
 /// A plug-in that was made. Each step is taken back once, and only if it was taken, on
@@ -191,6 +249,7 @@ struct Audio {
     /// What its window has to know of the ports, and where the bundle is.
     values: Values,
     bundle: PathBuf,
+    assets: Arc<Assets>,
     /// The control of each port, if that is one.
     heads: Vec<Option<usize>>,
     /// The ports that a hand is on. Many windows do not tell when it lets go, and then
@@ -244,9 +303,9 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     let (id, file) = parts_of(LV2, how.name).ok_or("this names no plug-in")?;
     let (id, file) = (id.to_owned(), file.to_owned());
     let folder = PathBuf::from(&file);
-    let state = match how.state {
-        None => State::default(),
-        Some(state) => read(state).ok_or("its state is damaged or not one of LV2")?,
+    let (state, assets) = match how.state {
+        None => (State::default(), Assets::new()),
+        Some(state) => restore_state(&folder, state)?,
     };
     let (rate, offline, (controls, own)) = (how.rate, how.offline, state);
     let made = there(&main, move || -> Result<_> {
@@ -308,6 +367,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         broken: None,
         values,
         bundle: folder,
+        assets: Arc::new(assets),
         held: Vec::with_capacity(KNOBS),
         news: Vec::with_capacity(KNOBS),
         line,
@@ -686,9 +746,13 @@ impl Audio {
             Some((self.plugin.ports[port].symbol.clone(), k.now as f32))
         });
         let own = own.collect::<Vec<_>>();
+        let assets = self.assets.clone();
         // It may say its state while it runs.
         let call = Box::new(move || {
-            let saved = core.instance.save(STATE).map(|all| write(&(own, all)));
+            let saved = core
+                .instance
+                .save(STATE)
+                .map(|all| write(&(own, all), &assets));
             let _ = answer.send(match saved {
                 Ok(all) if all.len() <= STATE => Saved::State(all.into()),
                 Ok(_) => Saved::Failed("its state is too large".into()),
@@ -715,4 +779,77 @@ impl Drop for Audio {
             std::mem::forget(e);
         }
     }
+}
+
+#[test]
+fn installed_asset_references_follow_only_the_verified_file() -> Result<()> {
+    use std::{ffi::CString, fs};
+    let temp = tempfile::tempdir()?;
+    let first = temp.path().join("First.lv2");
+    let second = temp.path().join("Second.lv2");
+    fs::create_dir_all(first.join("Data"))?;
+    let name = "Data/sine table";
+    let absolute = |bundle: &Path| -> Result<Vec<u8>> {
+        let full = bundle.join(name).canonicalize()?;
+        Ok(CString::new(full.to_str().ok_or("non-UTF8 fixture")?)?.into_bytes_with_nul())
+    };
+    fs::write(first.join(name), b"wave")?;
+    let key = "urn:test:table".to_string();
+    let original = absolute(&first)?;
+    let mut budget = lv2::AssetBudget::default();
+    let reference = budget
+        .capture(&first, &original)?
+        .ok_or("missing reference")?;
+    let assets = Assets::from([(key.clone(), (original.clone(), reference.clone()))]);
+    let state = (
+        vec![("level".into(), 0.75)],
+        vec![(key, PATH.into(), 1, original)],
+    );
+    let bytes = write(&state, &assets);
+    let legacy = write(&state, &Assets::new());
+    assert!(legacy.starts_with(HEAD));
+    fs::rename(&first, &second)?;
+    // An old absolute state remains byte for byte as it was.
+    assert_eq!(restore_state(&second, &legacy)?.0, state);
+    let (mut relocated, retained) = restore_state(&second, &bytes)?;
+    assert_eq!(relocated.0, state.0);
+    assert_eq!(relocated.1[0].3, absolute(&second)?);
+    assert_eq!(write(&relocated, &retained), bytes);
+    relocated.1[0].3 = b"new file\0".to_vec();
+    assert_eq!(
+        write(&relocated, &retained),
+        write(&relocated, &Assets::new())
+    );
+
+    let asset = second.join(name);
+    let sibling = temp.path().join("Other.lv2");
+    fs::create_dir(&sibling)?;
+    assert!(budget.capture(&sibling, &absolute(&second)?)?.is_none());
+    for path in [
+        "../Second.lv2/Data/sine table",
+        "Data/../Data/sine table",
+        "/outside",
+        "C:/outside",
+        "Data\\sine table",
+        "Data//sine table",
+        "Data",
+    ] {
+        let invalid = [&reference[..64], path.as_bytes()].concat();
+        assert!(budget.resolve(&second, &invalid).is_err());
+    }
+    fs::write(&asset, b"wAve")?;
+    assert!(restore_state(&second, &bytes).is_err());
+    fs::File::create(&asset)?.set_len((64 << 20) + 1)?;
+    assert!(budget.capture(&second, &absolute(&second)?)?.is_none());
+    assert!(restore_state(&second, &bytes).is_err());
+    fs::remove_file(&asset)?;
+    assert!(restore_state(&second, &bytes).is_err());
+    #[cfg(unix)]
+    {
+        let copy = second.join("Data/copy");
+        fs::write(&copy, b"wave")?;
+        std::os::unix::fs::symlink(copy, &asset)?;
+        assert!(restore_state(&second, &bytes).is_err());
+    }
+    Ok(())
 }
