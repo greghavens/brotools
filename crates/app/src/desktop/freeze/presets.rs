@@ -6,6 +6,8 @@ enum Route {
     Master,
     Output,
     Bus,
+    OutputSpeaker,
+    BusSpeaker,
 }
 fn route((from, name): &Source) -> (Route, String) {
     (
@@ -13,6 +15,8 @@ fn route((from, name): &Source) -> (Route, String) {
             MixSource::Master => Route::Master,
             MixSource::Output(_) => Route::Output,
             MixSource::Bus(_) => Route::Bus,
+            MixSource::BusSpeaker(..) => Route::BusSpeaker,
+            MixSource::OutputSpeaker(..) => Route::OutputSpeaker,
         },
         name.clone(),
     )
@@ -195,6 +199,22 @@ mod tests {
         assert_eq!(f.sources, [f.offered[0].clone()]);
         drop(dir);
         f.place = Place::Prompt;
+        let mut paths = Freezer::default();
+        let name = "Bed · 7.1 · LFE".to_owned();
+        paths
+            .sources
+            .push((MixSource::BusSpeaker(2, "LFE"), name.clone()));
+        let preset = paths.preset();
+        paths.offered = vec![
+            (MixSource::OutputSpeaker(1, "LFE"), name.clone()),
+            (MixSource::Bus(1), name.clone()),
+        ];
+        assert!(!paths.recall(&preset)?);
+        paths.offered.push((MixSource::BusSpeaker(5, "LFE"), name));
+        assert!(paths.recall(&preset)?);
+        assert_eq!(paths.sources, [paths.offered[2].clone()]);
+        paths.offered[2].1 = "Bed · 5.1 · LFE".into();
+        assert!(!paths.recall(&preset)?);
         f.offered.pop();
         f.sources = f.offered.clone();
         assert!(!f.recall(&p)?);

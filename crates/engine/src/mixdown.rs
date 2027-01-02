@@ -26,6 +26,10 @@ pub enum MixSource {
     Output(usize),
     /// All that is sent to the bus of this track, ahead of its plug-ins.
     Bus(usize),
+    /// A single channel in device order. Names survive changes of layout
+    /// without accidentally treating a side speaker as a rear speaker.
+    OutputSpeaker(usize, &'static str),
+    BusSpeaker(usize, &'static str),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mixdown {
@@ -143,6 +147,33 @@ impl Session {
         let master = std::iter::once((MixSource::Master, "Master".to_owned()));
         master.chain(outputs).chain(buses).collect()
     }
+    /// Individual speaker paths are additional bounce choices. Ordinary
+    /// stem sessions and existing scripts continue to see complete routes.
+    pub fn bounce_sources(&self) -> Vec<(MixSource, String)> {
+        let mut paths = self.mix_sources();
+        let mut singles = Vec::new();
+        for (path, name) in &paths {
+            let (layout, index) = match *path {
+                MixSource::Output(i) => (self.outputs[i].wide, i),
+                MixSource::Bus(i) => (self.tracks[i].routing.wide, i),
+                _ => continue,
+            };
+            let Some(layout) = layout else { continue };
+            for speaker in layout.speakers() {
+                let (kind, from) = if matches!(path, MixSource::Bus(_)) {
+                    ("Bus", MixSource::BusSpeaker(index, speaker.name))
+                } else {
+                    ("Output", MixSource::OutputSpeaker(index, speaker.name))
+                };
+                singles.push((
+                    from,
+                    format!("{kind} · {name} · {} · {}", layout.name(), speaker.name),
+                ));
+            }
+        }
+        paths.extend(singles);
+        paths
+    }
     /// A name that nothing in the session has.
     fn unused(&self, like: &str) -> String {
         let taken = |name: &str| {
@@ -193,6 +224,11 @@ impl Session {
             MixSource::Master => None,
             MixSource::Output(i) => Some(&base.outputs[i].name),
             MixSource::Bus(i) => Some(&base.tracks[i].name),
+            MixSource::BusSpeaker(..) | MixSource::OutputSpeaker(..) => {
+                return Err(
+                    "For stems select the whole bus or output and choose Multiple Mono".into(),
+                );
+            }
         };
         let mut out = Vec::new();
         for (i, track) in base.tracks.iter().enumerate() {
@@ -276,7 +312,9 @@ impl Session {
             return Err("select a range first".into());
         }
         let ending = render::ending(options.flac);
-        let known = self.mix_sources();
+        let known = self.bounce_sources();
+        // All taps of a bus share its one pre-insert meter, including frozen buses.
+        let mut noted = std::collections::BTreeMap::new();
         let mut doc = self.clone();
         // Where each one plays, the master for none, and the files it becomes.
         let mut jobs = Vec::new();
@@ -291,10 +329,12 @@ impl Session {
             // Of the session itself, before anything is added to it.
             let own = known.iter().find(|k| k.0 == *source);
             let (_, title) = own.ok_or("nothing plays into one of the sources any more")?;
-            let wide = match *source {
-                MixSource::Output(i) => self.outputs[i].wide,
-                MixSource::Bus(i) => self.tracks[i].routing.wide,
-                MixSource::Master => None,
+            let (wide, speaker) = match *source {
+                MixSource::Output(i) => (self.outputs[i].wide, None),
+                MixSource::Bus(i) => (self.tracks[i].routing.wide, None),
+                MixSource::OutputSpeaker(i, s) => (self.outputs[i].wide, Some(s)),
+                MixSource::BusSpeaker(i, s) => (self.tracks[i].routing.wide, Some(s)),
+                MixSource::Master => (None, None),
             };
             // A file for each channel, or one for all, of what is noted from this number on.
             let mut spread = |jobs: &mut Vec<_>, from: usize, layout: Layout, name, paths| {
@@ -308,7 +348,7 @@ impl Session {
                 wides.push((jobs.len(), layout, name));
                 let pairs = 1..=layout.speakers().len() / 2;
                 let pairs = pairs.map(|k| Some(from + k * surround::PAIRS));
-                jobs.extend(pairs.map(|from| (from, false, Clone::clone(&paths))));
+                jobs.extend(pairs.map(|from| (from, None, Clone::clone(&paths))));
                 Result::Ok(())
             };
             if options.stems {
@@ -321,17 +361,22 @@ impl Session {
                     let paths = render::paths(&options.folder, &name, ending);
                     match wide {
                         Some(layout) => spread(&mut jobs, from, layout, name, paths)?,
-                        None => jobs.push((Some(from), mono, paths)),
+                        None => jobs.push((Some(from), mono.then_some(Mode::Mean), paths)),
                     }
                 }
                 continue;
             }
             let (from, mono) = match *source {
-                MixSource::Master => (None, false),
-                MixSource::Output(i) => (Some(i), !self.outputs[i].stereo),
-                MixSource::Bus(i) => {
-                    doc.note(i, MOST_OUTPUTS + n);
-                    (Some(MOST_OUTPUTS + n), false)
+                MixSource::Master => (None, None),
+                MixSource::Output(i) | MixSource::OutputSpeaker(i, _) => {
+                    (Some(i), (!self.outputs[i].stereo).then_some(Mode::Mean))
+                }
+                MixSource::Bus(i) | MixSource::BusSpeaker(i, _) => {
+                    let address = *noted.entry(i).or_insert_with(|| {
+                        doc.note(i, MOST_OUTPUTS + n);
+                        MOST_OUTPUTS + n
+                    });
+                    (Some(address), None)
                 }
             };
             let name = match count {
@@ -340,7 +385,20 @@ impl Session {
             };
             let paths = render::paths(&options.folder, &name, ending);
             if let Some((layout, from)) = wide.zip(from) {
-                spread(&mut jobs, from, layout, name, paths)?;
+                if let Some(label) = speaker {
+                    // Bus pairs use the internal speaker order, not the
+                    // channel-mask order of an interleaved WAV.
+                    let k = layout
+                        .speakers()
+                        .iter()
+                        .position(|s| s.name == label)
+                        .ok_or("the speaker layout changed")?;
+                    let slot = from + (1 + k / 2) * surround::PAIRS;
+                    let side = if k % 2 == 0 { Mode::Left } else { Mode::Right };
+                    jobs.push((Some(slot), Some(side), paths));
+                } else {
+                    spread(&mut jobs, from, layout, name, paths)?;
+                }
                 continue;
             }
             jobs.push((from, mono, paths));
@@ -440,11 +498,11 @@ impl Session {
         for (n, (reel, (_, mono, paths))) in reels.into_iter().zip(jobs).enumerate() {
             watch.reach(played + n as f32 / count as f32 * (1. - played))?;
             let [whole, left, right] = paths;
-            let wanted = match options.format {
-                _ if mono => vec![(Mode::Mean, whole)],
-                Format::Interleaved => vec![(Mode::Stereo, whole)],
-                Format::Mono => vec![(Mode::Sum, whole)],
-                Format::MultipleMono => vec![(Mode::Left, left), (Mode::Right, right)],
+            let wanted = match (mono, options.format) {
+                (Some(mode), _) => vec![(mode, whole)],
+                (_, Format::Interleaved) => vec![(Mode::Stereo, whole)],
+                (_, Format::Mono) => vec![(Mode::Sum, whole)],
+                (_, Format::MultipleMono) => vec![(Mode::Left, left), (Mode::Right, right)],
             };
             let sides = wanted.len();
             for (n, (mode, path)) in wanted.into_iter().enumerate() {
