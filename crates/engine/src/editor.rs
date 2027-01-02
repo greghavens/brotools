@@ -1249,11 +1249,13 @@ pub fn replace_wav(
     let mut temp = staged_file(path, ".wav")?;
     let changed = "audio changed on disk during processing";
     let hash = if let Some((at, span)) = patch {
-        if span.is_empty()
-            || assets::transfer(path, temp.as_file_mut())? != known
-            || at
-                .checked_add(span.end - span.start)
-                .is_none_or(|end| end > temp.as_file().metadata().map_or(0, |m| m.len()))
+        if span.is_empty() || assets::transfer(path, temp.as_file_mut())? != known {
+            return Err(changed.into());
+        }
+        let size = temp.as_file().metadata()?.len();
+        if at
+            .checked_add(span.end - span.start)
+            .is_none_or(|end| end > size)
         {
             return Err(changed.into());
         }
@@ -1261,7 +1263,7 @@ pub fn replace_wav(
         let mut cursor = 0_u64;
         // Check the hash of exactly the input we consumed, including all
         // metadata outside the selected samples.
-        let copy = std::io::Write::by_ref(temp.as_file_mut());
+        let copy = temp.as_file_mut();
         let mut input = std::fs::File::open(print)?;
         let mut buf = vec![0_u8; 128 * 1024];
         use sha2::{Digest, Sha256};
@@ -1309,7 +1311,7 @@ fn staged_file(path: &Path, suffix: &str) -> Result<tempfile::NamedTempFile> {
     // If this fails, the file is another one than was noted all the same.
     let _ = backups::strike(path);
     // Trading places with the file turns this one into the backup.
-    let mut temp = tempfile::Builder::new()
+    let temp = tempfile::Builder::new()
         .prefix(".brotools-saving-")
         .suffix(suffix)
         .tempfile_in(std::path::absolute(parent(path))?)?;
