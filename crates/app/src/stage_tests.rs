@@ -1394,7 +1394,7 @@ fn dedicated_audition_keeps_preview_off_master() -> Result<()> {
         assert!(desk.out.audition(doc.prepare(&path)?, pick(4)).is_err());
         let preview = desk.out.audition(doc.prepare(&path)?, pick(2))?;
         for frame in desk.steps(8).as_chunks::<4>().0 {
-            assert_eq!(frame, [0., 0., 1., f32::from(stereo)]);
+            assert_eq!(frame, &[0., 0., 1., f32::from(stereo)]);
         }
         drop(preview);
         for frame in desk.steps(8).as_chunks::<4>().0 {
