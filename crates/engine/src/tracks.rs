@@ -1350,7 +1350,7 @@ impl Session {
                     t.take = None;
                     t.props.playlist = None;
                     t.origin = None;
-            t.props.recording_id=None;
+                    t.props.recording_id = None;
                     t.props.mark = Mark::default();
                 }
                 anchors.extend([sides.last().copied().unwrap_or(i); 2]);
