@@ -127,6 +127,7 @@
 <figure class="shot"><img src="img/plugin-bro-strip-1700.webp" srcset="img/plugin-bro-strip-1000.webp 1000w, img/plugin-bro-strip-1700.webp 1700w" sizes="(max-width: 860px) 92vw, 720px" width="1700" height="1272" alt="Bro Strip on the lead vocal: the EQ curve with a high pass at 90 Hz, the curve of the compressor, and the controls of both below. The meter shows 5.5 dB of reduction." loading="lazy"></figure>
 <p><strong>Fader</strong> enables the <strong>Output</strong> volume. Set its position to Pre to change the level going into the processors, or Post to adjust the result. At an expander ratio of 100:1 the gate opens at the threshold plus <strong>Hysteresis</strong> and closes at the threshold.</p>
 <p><strong>Key source</strong> chooses the detector input. Auto uses the key track if assigned, otherwise the input to each dynamics stage. Internal takes the signal just before the dynamics section. Key requires an assigned key track and is silent without one. The stereo pair shares one detector level. <strong>Average</strong> smooths the detected amplitude over 10 ms to reduce sensitivity to short hits.</p>
+<p>On a surround bus, <strong>Internal</strong> links the channels of each stereo pair. Center and LFE each use their own detector. <strong>Key</strong> applies the same external signal to every channel. <strong>All-Linked</strong> overrides the source selection and takes the loudest filtered input across the bus, except for LFE, which keeps its own detector. On stereo it acts like Internal.</p>
 <p>Turn on <strong>Sidechain filter</strong> and choose a shape and frequency. This filter comes before the existing key cuts. <strong>Key listen</strong> lets you hear the filtered detector input. With an explicit source or the filter on, listen also works with the expander and compressor off.</p>
 <p>Input trim, expander, compressor and a seven-band EQ in one window, for a channel that would need several plug-ins otherwise. The EQ is on when you open it, the expander and the compressor are off.</p>
 <p><strong>Key input:</strong> another track can trigger it, through the <a href="#dynamics">key filters</a>.</p>
@@ -139,6 +140,7 @@
 <tr><th scope="row">Fader position</th><td>Post, Pre</td><td>Post</td></tr>
 <tr><th scope="row">Expander hysteresis</th><td>0 to 30 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Key source</th><td>Auto, Internal, Key</td><td>Auto</td></tr>
+<tr><th scope="row">All-Linked</th><td>Off, On</td><td>Off</td></tr>
 <tr><th scope="row">Key detection</th><td>Peak, Average</td><td>Peak</td></tr>
 <tr><th scope="row">Sidechain filter</th><td>Off, On</td><td>Off</td></tr>
 <tr><th scope="row">Sidechain filter type</th><td>Low pass, High pass, Notch, Band pass</td><td>Low pass</td></tr>

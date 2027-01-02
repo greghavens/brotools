@@ -477,8 +477,27 @@ impl Process for DeEsser {
     }
 }
 
+/// The first pair prepares these independent pre-dynamics filters for
+/// the whole bus. No detector depends on a previously processed pair.
+struct Probe {
+    eq: Seven,
+    focus: Section,
+    key: Key,
+}
+fn focus_key(section: &mut Section, frames: &mut [Frame], band: bool) {
+    for f in frames {
+        for (ch, x) in f.iter_mut().enumerate() {
+            let sample = f64::from(*x);
+            let y = section.run(ch, sample);
+            *x = narrow(if band { sample - y } else { y });
+        }
+    }
+}
 /// Trim, expander, compressor, filters and EQ in one insert.
 pub struct Strip {
+    seat: Option<usize>,
+    lfe: Option<Box<Strip>>,
+    probes: Vec<Probe>,
     source: u8,
     side: Key,
     focus: [Section; 2],
@@ -496,6 +515,9 @@ pub struct Strip {
 impl Strip {
     pub fn new(rate: f64) -> Self {
         Self {
+            seat: None,
+            lfe: None,
+            probes: Vec::new(),
             source: 0,
             side: Key::new(rate),
             focus: Default::default(),
@@ -524,7 +546,30 @@ impl Process for Strip {
         self.eq_first = p[3] > 0.5;
         self.on = [p[4] > 0.5, p[5] > 0.5, p[6] > 0.5];
         let (gate, comp, key) = (&p[7..14], &p[14..21], &p[21..24]);
-        self.source = p[59].round() as u8;
+        if let Some(lfe) = &mut self.lfe {
+            lfe.set(p);
+        }
+        // The existing three source values and normalized lanes stay put.
+        let linked = self.source == 3;
+        self.source = if p[64] > 0.5 {
+            if self.seat.is_some() && p[23] <= 0.5 {
+                3
+            } else {
+                1
+            }
+        } else {
+            p[59].round() as u8
+        };
+        // Previously independent envelopes must start together when linking.
+        if linked != (self.source == 3) {
+            self.gate.reset();
+            self.comp.reset();
+            for probe in &mut self.probes {
+                probe.eq.reset();
+                probe.focus.reset();
+                probe.key.reset();
+            }
+        }
         let average = p[60] > 0.5;
         let response = if average {
             1. - pole(0.01, self.side.rate)
@@ -541,7 +586,11 @@ impl Process for Strip {
             _ => Shape::Notch,
         };
         self.side.set(key);
-        for filter in &mut self.focus {
+        for filter in self
+            .focus
+            .iter_mut()
+            .chain(self.probes.iter_mut().map(|p| &mut p.focus))
+        {
             filter.design(
                 shape,
                 p[63].into(),
@@ -564,6 +613,93 @@ impl Process for Strip {
         let mut e = [0.; 35];
         e[3..].copy_from_slice(&p[24..56]);
         self.eq.set(&e);
+        for probe in &mut self.probes {
+            probe.eq.set(&e);
+            probe.key.set(key);
+        }
+        if self.source == 3 {
+            // Each pair was filtered before taking the maximum. Filtering
+            // that rectified envelope again would change the detector.
+            self.gate.key.on = [false; 2];
+            self.comp.key.on = [false; 2];
+        }
+    }
+    fn seat(&mut self, pair: usize) {
+        self.seat = Some(pair);
+    }
+    fn link_with_key(&self) -> bool {
+        true
+    }
+    fn link(&mut self, others: usize) -> bool {
+        let rate = self.side.rate;
+        if self.seat == Some(1) {
+            self.lfe = Some(Box::new(Self::new(rate)));
+        }
+        if self.seat == Some(0) {
+            self.probes = (0..=others)
+                .map(|_| Probe {
+                    eq: Seven::new(rate),
+                    focus: Section::default(),
+                    key: Key::new(rate),
+                })
+                .collect();
+        }
+        true
+    }
+    fn run_bus(
+        &mut self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        own: Option<&[Frame]>,
+        beside: Rest<'_>,
+        tile: &mut [Frame],
+    ) -> f32 {
+        if self.source == 3 && beside.own == 0 {
+            tile.fill([0.; 2]);
+            let mut buffer = [[0.; 2]; TILE];
+            let part = &mut buffer[..audio.len()];
+            for (n, (probe, input)) in self.probes.iter_mut().zip(beside.all).enumerate() {
+                part.copy_from_slice(&input[beside.from..beside.from + audio.len()]);
+                self.input.run(part, None);
+                if self.pre {
+                    self.output.run(part, None);
+                }
+                if self.eq_first && self.on[0] {
+                    probe.eq.run(part, None);
+                }
+                if self.filter {
+                    focus_key(&mut probe.focus, part, self.band);
+                }
+                for (level, sample) in tile.iter_mut().zip(part.iter()) {
+                    let [left, right] = probe.key.run(*sample, None)[0];
+                    level[0] = level[0].max(left.abs());
+                    if n != 1 {
+                        level[0] = level[0].max(right.abs());
+                    }
+                }
+            }
+        }
+        let mut bass = [[0.; 2]; TILE];
+        let bass = &mut bass[..audio.len()];
+        let split = self.lfe.is_some();
+        let mut reduction = 0f32;
+        if let Some(lfe) = &mut self.lfe {
+            for (main, sub) in audio.iter_mut().zip(bass.iter_mut()) {
+                sub[1] = std::mem::take(&mut main[1]);
+            }
+            reduction = lfe.run_apart(bass, key, own);
+        }
+        let gain = if self.source == 3 {
+            self.run_apart(audio, Some(tile), None)
+        } else {
+            self.run_apart(audio, key, own)
+        };
+        if split {
+            for (main, sub) in audio.iter_mut().zip(bass) {
+                main[1] = sub[1];
+            }
+        }
+        reduction.min(gain)
     }
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
         self.run_apart(audio, key, None)
@@ -591,18 +727,12 @@ impl Process for Strip {
             2 => (Some(key.unwrap_or(&silence)), own),
             _ => (key, own),
         };
-        if self.filter || self.source == 1 {
+        if (self.filter && self.source != 3) || self.source == 1 {
             let source = key.unwrap_or(audio);
             signal[..audio.len()].copy_from_slice(&source[..audio.len()]);
             let process = |filter: &mut Section, frames: &mut [Frame]| {
                 if self.filter {
-                    for f in frames {
-                        for (ch, x) in f.iter_mut().enumerate() {
-                            let sample = f64::from(*x);
-                            let y = filter.run(ch, sample);
-                            *x = narrow(if self.band { sample - y } else { y });
-                        }
-                    }
+                    focus_key(filter, frames, self.band);
                 }
             };
             process(&mut self.focus[0], &mut signal[..audio.len()]);
@@ -637,6 +767,14 @@ impl Process for Strip {
         most
     }
     fn reset(&mut self) {
+        if let Some(lfe) = &mut self.lfe {
+            lfe.reset();
+        }
+        for probe in &mut self.probes {
+            probe.eq.reset();
+            probe.focus.reset();
+            probe.key.reset();
+        }
         self.side.reset();
         self.focus.iter_mut().for_each(Section::reset);
         self.eq.reset();
@@ -662,4 +800,156 @@ impl Process for Strip {
         let active = stages.into_iter().zip(self.on);
         active.filter(|s| s.1).map(|s| s.0.tail()).sum()
     }
+}
+
+#[test]
+fn strip_bus_detectors_keep_lfe_independent_and_follow_external_keys() {
+    use super::{Insert, Rack};
+    let process =
+        |pairs: usize, hot: usize, source: f32, linked: bool, block: usize, average: f32| {
+            let mut strip = Insert::new("strip");
+            strip.key = Some("Key".into());
+            strip.params = [
+                ("comp_on", 1.),
+                ("comp_threshold", -30.),
+                ("comp_ratio", 100.),
+                ("comp_attack", 0.01),
+                ("key_source", source),
+                ("key_detection", average),
+                ("all_linked", f32::from(u8::from(linked))),
+            ]
+            .map(|(k, v)| (k.into(), v))
+            .into();
+            let group = (0..pairs).collect::<Vec<_>>();
+            let mut racks = group
+                .iter()
+                .map(|&seat| {
+                    let mut rack = Rack::build(std::slice::from_ref(&strip), 48000, &mut 0, 0).0;
+                    rack.link(pairs - 1, seat);
+                    rack.reset(0);
+                    rack
+                })
+                .collect::<Vec<_>>();
+            let mut scratch = vec![[[0.; 2]; TILE]; pairs];
+            let mut input = vec![[[0.001; 2]; TILE]; pairs];
+            for f in &mut input[hot / 2] {
+                f[hot % 2] = 0.9;
+            }
+            let ext = [[[0.6; 2]; TILE]];
+            let mut out = input.clone();
+            let mut from = 0;
+            while from < TILE {
+                let take = block.min(TILE - from);
+                out.clone_from(&input);
+                Rack::run_group(
+                    &mut racks,
+                    &group,
+                    (&mut out, take),
+                    &mut scratch,
+                    (&ext, &[]),
+                    (from as u64, None),
+                );
+                from += take;
+            }
+            let end = (TILE - 1) % block;
+            (0..2 * pairs)
+                .map(|i| out[i / 2][end][i % 2] / input[i / 2][end][i % 2])
+                .collect::<Vec<_>>()
+        };
+    for pairs in [3, 4, 6] {
+        let hot = pairs * 2 - 1;
+        let same = process(pairs, hot, 1., true, TILE, 0.);
+        assert_eq!(same, process(pairs, hot, 1., true, 7, 0.));
+        // All-Linked overrides Key. LFE alone must never pull down the main channels.
+        let only_bass = process(pairs, 3, 2., true, TILE, 0.);
+        let center = process(pairs, 2, 1., false, TILE, 0.);
+        let local = process(pairs, hot, 1., false, TILE, 0.);
+        let external = process(pairs, hot, 2., false, TILE, 0.);
+        let average = process(pairs, hot, 2., true, TILE, 1.);
+        assert_eq!(average, process(pairs, hot, 2., true, 7, 1.));
+        assert!(average[0] > same[0] * 2. && average[0] < 0.5);
+        assert_eq!(average[3], 1.);
+        assert!((average[0] - average[hot]).abs() < 1e-5);
+        for i in 0..2 * pairs {
+            assert_eq!(same[i] < 0.1, i != 3);
+            if i != 3 {
+                assert!((same[i] - same[hot]).abs() < 1e-5);
+            }
+            assert_eq!(only_bass[i] < 0.1, i == 3);
+            assert_eq!(center[i] < 0.1, i == 2);
+            assert_eq!(local[i] < 0.1, i / 2 == hot / 2);
+            assert!(external[i] < 0.1);
+        }
+    }
+    // One stereo pair is already linked internally. It must ignore an attached
+    // loud external key, including when auditioning the detector.
+    for listen in [0., 1.] {
+        let mut strip = Insert::new("strip");
+        strip.key = Some("Key".into());
+        strip.params = [
+            ("all_linked", 1.),
+            ("key_source", 2.),
+            ("key_listen", listen),
+            ("comp_on", 1.),
+            ("comp_threshold", -30.),
+            ("comp_attack", 0.01),
+        ]
+        .map(|(k, v)| (k.into(), v))
+        .into();
+        let mut rack = Rack::build(&[strip], 48000, &mut 0, 0).0;
+        rack.reset(0);
+        let mut audio = [[0.001, 0.002]; TILE];
+        rack.run(&mut audio, &[[[0.9; 2]; TILE]], &[], (0, None));
+        assert_eq!(audio, [[0.001, 0.002]; TILE]);
+    }
+}
+#[test]
+fn strip_bus_detectors_filter_channels_before_taking_the_peak() {
+    use super::{Insert, Rack};
+    let mut strip = Insert::new("strip");
+    strip.params = [
+        ("all_linked", 1.),
+        ("gate_on", 1.),
+        ("gate_ratio", 100.),
+        ("gate_threshold", -24.),
+        ("gate_hold", 5.),
+        ("gate_release", 5.),
+        ("key_detection", 1.),
+        ("focus_on", 1.),
+        ("focus_type", 1.),
+        ("focus_frequency", 2000.),
+        ("key_hp", 120.),
+    ]
+    .map(|(k, v)| (k.into(), v))
+    .into();
+    let group = [0, 1, 2, 3, 4, 5];
+    let mut racks = group.map(|seat| {
+        let mut rack = Rack::build(std::slice::from_ref(&strip), 48000, &mut 0, 0).0;
+        rack.link(5, seat);
+        rack.reset(0);
+        rack
+    });
+    let mut scratch = [[[0.; 2]; TILE]; 6];
+    let mut audio = scratch;
+    // The same absolute level throughout. Only the alternating signal passes
+    // the two high-pass filters. It reaches the rear height input alone.
+    for n in 0..80 {
+        audio.fill([[0.01; 2]; TILE]);
+        for (i, sample) in audio[5].iter_mut().enumerate() {
+            sample[1] = if n < 40 && i % 2 == 0 { -0.9 } else { 0.9 };
+        }
+        Rack::run_group(
+            &mut racks,
+            &group,
+            (&mut audio, TILE),
+            &mut scratch,
+            (&[], &[]),
+            ((n * TILE) as u64, None),
+        );
+        if n == 39 {
+            assert!(audio[0][TILE - 1][0] > 0.009);
+            assert!(audio[1][TILE - 1][1] < 0.001);
+        }
+    }
+    assert!(audio[0][TILE - 1][0] < 0.001);
 }

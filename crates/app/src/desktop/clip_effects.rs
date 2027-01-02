@@ -323,6 +323,9 @@ impl Studio {
                 }
                 _ => {}
             }
+            if p.id == "all_linked" {
+                continue;
+            }
             if p.id == "key_source" {
                 ui.strong("Sidechain");
                 // Clips have no external key route.
