@@ -1097,6 +1097,7 @@ fn hosted_peer_keeps_its_inverted_trim_during_edits() -> Result<()> {
 #[test]
 fn moving_trim_follows_the_uninterrupted_gain_on_a_longest_hosted_peer() -> Result<()> {
     verify_hosted_pair(&[2, 1], 0, false, Peer::Moving)?;
+    verify_hosted_pair(&[2, 1], 1, false, Peer::Seeking)?;
     verify_hosted_pair(&[2, 1], 1, true, Peer::Moving)
 }
 #[derive(PartialEq)]
@@ -1104,6 +1105,7 @@ enum Peer {
     Plain,
     Static,
     Moving,
+    Seeking,
 }
 fn verify_hosted_pair(
     counts: &[usize],
@@ -1112,7 +1114,9 @@ fn verify_hosted_pair(
     peer: Peer,
 ) -> Result<()> {
     let peer_trim = peer != Peer::Plain;
-    let moving = peer == Peer::Moving;
+    const SEEK: usize = 25_889;
+    let seeking = peer == Peer::Seeking;
+    let moving = peer == Peer::Moving || seeking;
     const SHIFT: usize = 317;
     let count = counts[target];
     use crate::desktop::plugins::Change;
@@ -1181,6 +1185,13 @@ fn verify_hosted_pair(
         player.play();
         for part in frames.chunks_mut(256) {
             player.render(part);
+        }
+        if seeking {
+            player.seek(SEEK as u64);
+            player.play();
+            for part in frames[SEEK..].chunks_mut(256) {
+                player.render(part);
+            }
         }
         Some(frames)
     } else {
@@ -1384,7 +1395,16 @@ fn verify_hosted_pair(
         let mut heard = 0;
         let mut joined = 0;
         let mut warmed = 0;
+        let mut sought = None;
         while joined < 8 {
+            if seeking && warmed == delay && sought.is_none() {
+                // Full latency primed but not installed. A seek must discard
+                // that history and start over from a different tick phase.
+                assert!(!new.begun.load(Acquire));
+                desk.studio.run(Action::Seek(SEEK as u64))?;
+                assert!(matches!(new.pending_seek(), Ok(Some(_))));
+                sought = Some(heard);
+            }
             assert!(heard < 4 * RATE as usize, "replacement never started");
             let out = desk.rig.turn(
                 |out, time, now| {
@@ -1397,11 +1417,27 @@ fn verify_hosted_pair(
                 },
                 |_, _, _| {},
             );
+            if sought == Some(heard) {
+                assert!(!new.begun.load(Acquire));
+                assert_eq!(old.reached() as usize, SEEK + out.len() / 4);
+                assert!(new.pending_seek() == Ok(None));
+            }
             for frame in out.as_chunks::<4>().0 {
-                let expected = desk.music[(start + heard) % desk.music.len()];
-                let second = desk.music[(start + heard - SHIFT) % desk.music.len()];
+                let at = if let Some(since) = sought {
+                    let elapsed = heard - since;
+                    // Exclude only the device pipeline after the discontinuity.
+                    if elapsed < delay {
+                        heard += 1;
+                        continue;
+                    }
+                    SEEK + elapsed - delay
+                } else {
+                    start + heard
+                };
+                let expected = desk.music[at % desk.music.len()];
+                let second = desk.music[(at - SHIFT) % desk.music.len()];
                 let reference = match &uninterrupted {
-                    Some(frames) => frames[start + heard],
+                    Some(frames) => frames[at],
                     None => [0, 1].map(|i| expected[i] * gain + second[i] * second_gain),
                 };
                 assert!(
@@ -1417,7 +1453,7 @@ fn verify_hosted_pair(
                 assert!(all_processing);
                 assert_eq!(warmed, delay);
                 joined += 1;
-            } else if all_processing {
+            } else if all_processing && sought.is_none() {
                 // Each test helper adds 1,536 frames, exactly six simulated
                 // device blocks. The old mix still plays throughout.
                 assert!(first.iter().all(|client| client.is_processing()));
@@ -1427,9 +1463,21 @@ fn verify_hosted_pair(
             desk.look();
             thread::sleep(Duration::from_millis(6));
         }
-        assert_eq!(new.reached() as usize, start + heard + delay);
+        let verified = if let Some(since) = sought {
+            assert!(heard - since >= delay + 8 * 256);
+            assert_eq!(new.reached() as usize, SEEK + heard - since);
+            eprintln!(
+                "Matched {} frames after seek to {SEEK}",
+                heard - since - delay
+            );
+            heard - delay
+        } else {
+            assert!(!seeking);
+            assert_eq!(new.reached() as usize, start + heard + delay);
+            heard
+        };
         eprintln!(
-            "Verified {heard} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, {name} on {target}"
+            "Verified {verified} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, {name} on {target}"
         );
         // Desk polls playback without App::update. Follow the window's
         // retirement path only once the old renderer has really finished.
