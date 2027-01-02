@@ -596,3 +596,117 @@ fn a_change_of_tempo_leaves_one_clip_in_the_list() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn extracting_midi_tracks_uses_trimmed_pages_and_the_tempo_map() -> Result<()> {
+    use brotools_engine::{Extraction, Watch};
+    use std::collections::BTreeSet;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("melody.brotools");
+    let wav = dir.path().join("voice.wav");
+    let mut writer = hound::WavWriter::create(
+        &wav,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for n in 0..148_800 {
+        let (hz, level) = match n {
+            0..4800 => (880., 1.),
+            4800..110400 => (220., 0.24),
+            124800..139200 => (523.251, 0.7),
+            _ => (0., 0.),
+        };
+        let phase = n as f32 * std::f32::consts::TAU * hz / 48000.;
+        let sample = (level * 24000. * (phase.sin() + 0.2 * (2. * phase).sin())) as i16;
+        writer.write_sample(sample)?;
+        writer.write_sample(-sample)?;
+    }
+    writer.finalize()?;
+    let bytes = std::fs::read(&wav)?;
+    let mut doc = Session::stems(&path, std::slice::from_ref(&wav))?;
+    let clip = &mut doc.tracks[0].clips[0];
+    clip.offset = 4800;
+    clip.frames = 144000;
+    clip.start = BEAT;
+    let mut muted = clip.clone();
+    muted.start += 144000;
+    muted.muted = true;
+    doc.tracks[0].clips.push(muted);
+    let mut pool = MediaPool::default();
+    pool.limit = Some(0);
+    doc.compile(&path, &mut pool)?;
+    let first = BTreeSet::from([0]);
+    let before = doc.clone();
+    let off = Watch::default();
+    off.cancel();
+    assert!(
+        doc.extract_midi(&path, &pool, &first, Extraction::Melodic, &off)
+            .is_err()
+    );
+    assert_eq!(doc, before);
+    let watch = Watch::default();
+    let mut drums = doc.clone();
+    let guide = keys("Count");
+    drums.tracks.push(guide.clone());
+    drums.tracks[1].midi.as_mut().unwrap().format = 2;
+    let malformed = drums.clone();
+    assert!(
+        drums
+            .extract_midi(&path, &pool, &first, Extraction::Percussive(38), &watch)
+            .is_err()
+    );
+    assert_eq!(drums, malformed);
+    drums.tracks[1].midi.as_mut().unwrap().format = 0;
+    let prior = heard(&drums, 1)?;
+    drums.extract_midi(&path, &pool, &first, Extraction::Percussive(38), &watch)?;
+    assert_eq!(drums.tracks[2], guide);
+    assert_eq!(heard(&drums, 2)?, prior);
+    let notes = &Score::compile(&drums)?.notes[1];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.start.abs_diff(144000) < 480 && n.key == 38),
+        "{notes:?}"
+    );
+    doc.tracks.push(keys("Guide"));
+    doc.continuous_tempo(
+        0,
+        1920,
+        [60., 120.],
+        brotools_engine::midi::TempoShape::Linear,
+        1,
+    )?;
+    let conductor = doc.tracks[1].clone();
+    let made = doc.extract_midi(&path, &pool, &first, Extraction::Melodic, &watch)?;
+    assert_eq!(doc.tracks[2], conductor);
+    assert_eq!(made, BTreeSet::from([1]));
+    assert_eq!(doc.tracks[0], before.tracks[0]);
+    assert_eq!(doc.tracks[2].name, "Guide");
+    assert!(doc.tracks[1].shows_note_clips());
+    assert!(!doc.tracks[1].clips.is_empty());
+    let score = Score::compile(&doc)?;
+    let notes = &score.notes[1];
+    assert_eq!(
+        notes.iter().map(|n| n.key).collect::<Vec<_>>(),
+        [57, 72],
+        "{notes:?}"
+    );
+    assert!(notes[0].velocity < notes[1].velocity);
+    assert!(
+        notes[0].start.abs_diff(BEAT) < 1500 && notes[0].stop.abs_diff(129600) < 1500,
+        "{notes:?}"
+    );
+    assert!(
+        notes[1].start.abs_diff(144000) < 1500 && notes[1].stop.abs_diff(158400) < 1500,
+        "{notes:?}"
+    );
+    doc.save_new(&path)?;
+    let reopened = Session::load(&path)?;
+    assert_eq!(heard(&reopened, 1)?, heard(&doc, 1)?);
+    assert_eq!(std::fs::read(wav)?, bytes);
+    Ok(())
+}

@@ -1,7 +1,8 @@
 //! Choosing tracks, and the commands of the Track menu and of the menu behind
 //! a track's name. Each one is a single undo step.
 use super::*;
-use brotools_engine::{BatchRename, Clips, Duplicate, Kind, SortBy, Track};
+use brotools_engine::{BatchRename, Clips, Committed, Duplicate, Extraction, Kind, SortBy, Track};
+pub(super) const EXTRACT: &str = "Extract MIDI to New Track";
 use egui::{Key, Modifiers};
 use skin::*;
 use std::collections::BTreeSet;
@@ -77,6 +78,7 @@ pub(super) enum Do {
     Batch,
     Sort(SortBy),
     Duplicate,
+    Extract,
     Split,
     Active(bool),
     Delete,
@@ -128,6 +130,7 @@ impl Bank {
 }
 pub(super) enum Dialog {
     Duplicate(Duplicate),
+    Extract(Extraction),
     /// Some of the tracks to delete are folders with tracks in them.
     Delete {
         folders: bool,
@@ -274,6 +277,9 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
     };
     p.item(ui, true, active, "", Do::Active(props.inactive));
     p.item(ui, true, "Scroll Into View", "", Do::Scroll);
+    if kind == Kind::Audio {
+        p.item(ui, track.frozen.is_none(), EXTRACT, "", Do::Extract);
+    }
     if track.midi.is_some() {
         p.item(ui, true, "Open in MIDI Event List", "Alt+=", Do::Events);
         let name = match props.note_clips {
@@ -568,6 +574,15 @@ impl Studio {
         match what {
             Do::New => self.new_tracks(),
             Do::Click => self.create_click()?,
+            Do::Extract => {
+                if some()?
+                    .iter()
+                    .any(|&i| doc.tracks[i].kind() != Kind::Audio || doc.tracks[i].frozen.is_some())
+                {
+                    return Err("select unfrozen audio tracks to extract MIDI".into());
+                }
+                self.board.dialog = Some(Dialog::Extract(Extraction::Melodic));
+            }
             Do::Group(act) => self.group_act(act)?,
             Do::Rename => {
                 let own = *some()?.first().ok_or("select a track first")?;
@@ -891,6 +906,26 @@ impl Studio {
         let chosen = self.chosen();
         let id = egui::Id::new("track dialog").with(std::mem::discriminant(&dialog));
         egui::Modal::new(id).show(ctx, |ui| match &mut dialog {
+            Dialog::Extract(mode)=>{
+                ui.set_width(335.);
+                ui.heading("Audio to MIDI");
+                ui.radio_value(mode,Extraction::Melodic,"Melodic · one pitch at a time");
+                if ui.radio(matches!(mode,Extraction::Percussive(_)),"Percussive · one note per attack").clicked() {
+                    *mode=Extraction::Percussive(36);
+                }
+                if let Extraction::Percussive(key)=mode{
+                    ui.horizontal(|ui|{
+                        ui.label("MIDI key");
+                        ui.add(egui::DragValue::new(key).range(0..=127));
+                    });
+                }
+                ui.label("Analyze source audio before effects, gain and fades. Each selected track gets a new instrument track beside it. The original audio stays in place.");
+                ui.separator();
+                ui.horizontal(|ui|{
+                    done|=ui.button("Cancel").clicked();
+                    ok|=ui.add(egui::Button::new(EXTRACT).fill(PICKED)).clicked();
+                });
+            }
             Dialog::Duplicate(what) => {
                 ui.set_width(260.);
                 ui.heading("Duplicate Tracks");
@@ -1014,6 +1049,16 @@ impl Studio {
             return;
         }
         let result = match &dialog {
+            Dialog::Extract(mode) => {
+                let mode = *mode;
+                self.render(EXTRACT, move |doc, path, pool, _, watch| {
+                    let tracks = doc.extract_midi(path, pool, &chosen, mode, watch)?;
+                    Ok(Committed {
+                        tracks,
+                        ..Default::default()
+                    })
+                })
+            }
             Dialog::Duplicate(what) => {
                 self.rework("Duplicated", |d, _, _| d.duplicate_tracks(&chosen, what))
             }
@@ -1108,6 +1153,7 @@ impl Studio {
         p.item(ui, open, "Group…", "Ctrl+G", Do::Group(groups::Act::New));
         p.item(ui, any, "Duplicate…", "Alt+Shift+D", Do::Duplicate);
         p.item(ui, all(Kind::Audio), "Split Into Mono", "", Do::Split);
+        p.item(ui, all(Kind::Audio), EXTRACT, "", Do::Extract);
         let name = if off { "Make Active" } else { "Make Inactive" };
         p.item(ui, any, name, "", Do::Active(off));
         p.item(ui, any, "Delete…", "", Do::Delete);

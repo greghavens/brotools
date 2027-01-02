@@ -607,6 +607,8 @@ impl Studio {
                 let said = self.warps.said.take().unwrap_or_default();
                 let done = match job.title {
                     elastic::NAME => format!("Warped{said}"),
+                    board::EXTRACT => "Extracted MIDI".into(),
+                    _ if !made.tracks.is_empty() => "Committed".into(),
                     _ => "Frozen".into(),
                 };
                 let fits = job.fits.take();
@@ -632,7 +634,7 @@ impl Studio {
         (new, done): (BTreeSet<usize>, &str),
     ) -> Result<()> {
         if !new.is_empty() {
-            return self.adopt(before, next, pool, new, "Committed");
+            return self.adopt(before, next, pool, new, done);
         }
         let (span, chosen) = (self.span.clone(), self.chosen());
         self.adopt(before, next, pool, chosen, done)?;

@@ -785,3 +785,54 @@ fn files_and_stretched_edits_go_by_the_timeline_selection() -> Result<()> {
     assert_eq!(places(&w), fitted, "{status}");
     Ok(())
 }
+
+#[test]
+fn audio_to_midi_dialog_preserves_sources_and_undo() -> Result<()> {
+    let mut w = Window::new()?;
+    let path = w.studio.path.with_file_name("extract.brotools");
+    let wav = path.with_extension("wav");
+    let mut writer = hound::WavWriter::create(
+        &wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for n in 0..12000 {
+        writer.write_sample(
+            ((n as f32 * std::f32::consts::TAU * 440. / 48000.).sin() * 15000.) as i16,
+        )?;
+    }
+    writer.finalize()?;
+    let mut next = Session::stems(&path, &[wav])?;
+    let mut muted = next.tracks[0].clone();
+    muted.name = "Muted".into();
+    muted.clips[0].muted = true;
+    muted.props.mark = Default::default();
+    next.tracks.push(muted);
+    next.save_new(&path)?;
+    w.studio.run(Action::Open(path))?;
+    let before = doc(&w).clone();
+    w.studio.choose(set([0, 1]));
+    w.studio.track_do(Do::Extract);
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    let refusal = wait(&mut w);
+    assert!(refusal.contains("Muted"), "{refusal}");
+    assert_eq!(doc(&w), &before);
+    w.studio.choose(set([0]));
+    w.studio.track_do_on(0, Do::Extract);
+    assert!(matches!(
+        w.studio.board.dialog,
+        Some(board::Dialog::Extract(_))
+    ));
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    assert_eq!(wait(&mut w), "Extracted MIDI");
+    assert_eq!(w.studio.chosen(), set([1]));
+    assert_eq!(w.studio.score.notes[1][0].key, 69);
+    assert_eq!(doc(&w).tracks[0], before.tracks[0]);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
