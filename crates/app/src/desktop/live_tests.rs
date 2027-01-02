@@ -517,7 +517,7 @@ fn punch_live_pitch() -> Result<()> {
     live.warp_clips(
         &desk.studio.path,
         &mut Default::default(),
-        &[((1, 0), WarpEdit::Tune(150, source.frames))],
+        &[((1, 0), WarpEdit::Tune(150, source.frames + 3000))],
         &Default::default(),
         &Default::default(),
     )?;
@@ -532,7 +532,7 @@ fn punch_live_pitch() -> Result<()> {
     )?;
     let expected = desk.audio(&printed.tracks[1].clips[0]);
     let scratch = desk.dir.path().join(&printed.tracks[1].clips[0].media);
-    assert_ne!(expected, raw);
+    assert_eq!(expected.len(), raw.len() + 3000);
     let _ = brotools_engine::discard(&files, "".into());
     assert!(!scratch.exists());
     desk.studio.refresh(
