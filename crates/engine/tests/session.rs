@@ -2597,6 +2597,88 @@ fn matching_channels() -> Result<()> {
     let (choice, file, offset) = choices[0];
     assert_eq!((file, offset), (boom.canonicalize()?.as_path(), 30));
     let before = doc.clone();
+    let slice = sound("Slice.wav", 48000, 1030, 20, 0.4)?.canonicalize()?;
+    let mut cut = doc.clone();
+    let guide = &mut cut.tracks[0].clips[0];
+    guide.props.line = vec![
+        GainPoint {
+            frame: 20,
+            gain: 0.25,
+            step: false,
+        },
+        GainPoint {
+            frame: 60,
+            gain: 0.75,
+            step: false,
+        },
+    ]
+    .into();
+    let find = |doc: &Session| {
+        doc.tracks[0].clips[0].field_matches_in(2510..2530, &project, 48000, dir.path(), &watch)
+    };
+    let list = find(&cut)?;
+    let (index, _, off) = list.choices(0).find(|(_, p, _)| *p == slice).unwrap();
+    assert_eq!(off, 0);
+    assert!(
+        list.replacement(&doc, &project, (0, 0), index, &watch)
+            .is_err()
+    );
+    let render = |doc: &Session| -> Result<Vec<[f32; 2]>> {
+        let mut player = doc.audition(&project, &mut brotools_engine::MediaPool::default())?;
+        player.play();
+        let mut audio = vec![[0.; 2]; 2550];
+        player.render(&mut audio);
+        Ok(audio)
+    };
+    let mut faded = cut.clone();
+    let reference = render(&cut)?;
+    list.replace(&mut cut, &project, (0, 0), index, &watch)?;
+    let pieces = &cut.tracks[0].clips;
+    assert_eq!(
+        pieces
+            .iter()
+            .map(|c| (c.start, c.offset, c.frames))
+            .collect::<Vec<_>>(),
+        [(2500, 20, 10), (2510, 0, 20), (2530, 50, 20)]
+    );
+    assert_eq!(pieces[1].props.sync, None);
+    assert!(pieces[1].props.events.is_empty());
+    let output = render(&cut)?;
+    for i in 2500..2550 {
+        let gain = if (2510..2530).contains(&i) { 4. } else { 1. };
+        assert!((output[i][0] - gain * reference[i][0]).abs() < 1e-6);
+    }
+    let save = dir.path().join("Cut.brotools");
+    cut.save_new(&save)?;
+    assert_eq!(Session::load(&save)?, cut);
+    faded.tracks[0].clips[0].fades = Some(brotools_engine::Fades {
+        first: 20,
+        end: 70,
+        fade_in: 25,
+        fade_out: 5,
+        in_shape: Default::default(),
+        out_shape: Default::default(),
+    });
+    let list = find(&faded)?;
+    let slot = |p: &Path| list.choices(0).find(|(_, path, _)| *path == p).unwrap().0;
+    let original = faded.clone();
+    assert!(
+        list.replace(&mut faded, &project, (0, 0), slot(&slice), &watch)
+            .is_err()
+    );
+    assert_eq!(faded, original);
+    list.replace(
+        &mut faded,
+        &project,
+        (0, 0),
+        slot(&boom.canonicalize()?),
+        &watch,
+    )?;
+    let reference = render(&original)?;
+    let output = render(&faded)?;
+    for i in 2510..2530 {
+        assert!((output[i][0] - 2. * reference[i][0]).abs() < 1e-6);
+    }
     matches.replace(&mut doc, &project, (0, 0), choice, &watch)?;
     let clip = &doc.tracks[0].clips[0];
     assert_eq!((clip.start, clip.offset, clip.frames), (2500, 30, 50));
