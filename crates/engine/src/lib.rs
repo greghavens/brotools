@@ -18,7 +18,7 @@ mod clip_gain;
 pub use clip_gain::{Bypassed, CopiedGain};
 mod clips;
 pub use carry::Carry;
-pub use clips::{ClipEffects, ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
+pub use clips::{ClipEffects, ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN, Pedal};
 mod commit;
 pub use commit::{Bounce, Commit, Committed, Format, Source as CommitSource};
 mod masters;

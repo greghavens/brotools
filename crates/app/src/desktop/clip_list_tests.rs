@@ -193,6 +193,52 @@ fn rating_sort_places_unrated_clips_below_one_star() -> Result<()> {
     Ok(())
 }
 #[test]
+fn listed_pedal_chains_require_matching_slots() -> Result<()> {
+    let mut w = listed()?;
+    let mut chain = ["tuner", "drive", "amp", "chorus"].map(brotools_engine::plugins::Insert::new);
+    chain[0].params.insert("a440".into(), 442.);
+    chain[1].params.insert("drive".into(), 8.);
+    chain[2].params.insert("voice".into(), 2.);
+    chain[3].bypass = true;
+    w.studio.arrange("Build rig", |d| {
+        d.tracks[0].inserts = chain.to_vec();
+        Ok(())
+    })?;
+    w.studio.sync_list();
+    let row = doc(&w).loose[0].row();
+    let rows: BTreeSet<_> = [row.clone()].into();
+    w.studio.paste_target = Some(0);
+    w.studio.clip_list.chosen = rows.clone();
+    w.studio.clip_list_do(Do::StoreRig);
+    let mut saved: Session = serde_json::from_slice(&serde_json::to_vec(doc(&w))?)?;
+    assert_eq!(saved.loose[0].props.pedals.len(), 3, "{}", w.studio.status);
+    saved.tracks[0].inserts.swap(0, 1);
+    let before = saved.clone();
+    assert!(saved.recall_listed_rig(&row, 0).is_err());
+    assert_eq!(saved, before);
+    saved.tracks[0].inserts[1]
+        .params
+        .insert("playing".into(), 1.);
+    assert!(saved.store_listed_rig(&rows, 0).is_err());
+    saved.store_listed_amp(&rows, None)?;
+    assert!(saved.loose[0].props.pedals.is_empty());
+    w.studio.arrange("Reset rig", |d| {
+        for insert in &mut d.tracks[0].inserts {
+            insert.params.clear();
+            insert.bypass = false;
+        }
+        Ok(())
+    })?;
+    let before = doc(&w).clone();
+    w.studio.paste_target = Some(0);
+    w.studio.clip_list.chosen = rows;
+    w.studio.clip_list_do(Do::RecallRig);
+    assert_eq!(doc(&w).tracks[0].inserts, chain, "{}", w.studio.status);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
 fn listed_amp_settings_round_trip_and_undo() -> Result<()> {
     let mut w = listed()?;
     let mut amp = brotools_engine::plugins::Insert::new("amp");

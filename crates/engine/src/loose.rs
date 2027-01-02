@@ -370,22 +370,78 @@ impl Session {
         clips::check_amp(&amp.params)?;
         Ok(slot)
     }
+    fn track_pedals(&self, track: usize, amp: usize) -> Result<Arc<[Pedal]>> {
+        let mut pedals = Vec::new();
+        for (slot, i) in self.tracks[track].inserts.iter().enumerate() {
+            if slot == amp {
+                continue;
+            }
+            if i.safe
+                || !i.moves.is_empty()
+                || i.key.is_some()
+                || i.outside.is_some()
+                || i.original_state.is_some()
+                || i.compatibility.is_some()
+                || i.foreign.is_some()
+                || i.hardware.is_some()
+            {
+                return Err(
+                    "use native pedals without automation, automation safe or sidechains".into(),
+                );
+            }
+            pedals.push(Pedal {
+                slot,
+                plugin: i.plugin.clone(),
+                bypass: i.bypass,
+                params: i.params.clone(),
+            });
+        }
+        clips::check_pedals(&pedals)?;
+        if pedals.is_empty() {
+            return Err("add a pedal or tuner alongside Bro Amp".into());
+        }
+        Ok(pedals.into())
+    }
     /// None clears only the native snapshot.
     pub fn store_listed_amp(&mut self, rows: &BTreeSet<Row>, track: Option<usize>) -> Result<()> {
+        self.store_guitar(rows, track, false)
+    }
+    pub fn store_listed_rig(&mut self, rows: &BTreeSet<Row>, track: usize) -> Result<()> {
+        self.store_guitar(rows, Some(track), true)
+    }
+    fn store_guitar(
+        &mut self,
+        rows: &BTreeSet<Row>,
+        track: Option<usize>,
+        rig: bool,
+    ) -> Result<()> {
+        let mut pedals = Arc::default();
         if rows.is_empty() || rows.iter().any(|r| r.notes.is_some()) {
             return Err("select audio clips for Bro Amp".into());
         }
         let snapshot = if let Some(i) = track {
             let slot = self.amp_slot(i)?;
+            if rig {
+                pedals = self.track_pedals(i, slot)?;
+            }
             Some(std::sync::Arc::new(
                 self.tracks[i].inserts[slot].params.clone(),
             ))
         } else {
             None
         };
-        self.edit_listed(rows, |clip| clip.props.amp = snapshot.clone())
+        self.edit_listed(rows, |clip| {
+            clip.props.amp = snapshot.clone();
+            clip.props.pedals = pedals.clone();
+        })
     }
     pub fn recall_listed_amp(&mut self, row: &Row, track: usize) -> Result<()> {
+        self.recall_guitar(row, track, false)
+    }
+    pub fn recall_listed_rig(&mut self, row: &Row, track: usize) -> Result<()> {
+        self.recall_guitar(row, track, true)
+    }
+    fn recall_guitar(&mut self, row: &Row, track: usize, rig: bool) -> Result<()> {
         let slot = self.amp_slot(track)?;
         let list = self.clip_list();
         let entry = list.get(row).ok_or("the clip is no longer listed")?;
@@ -396,16 +452,35 @@ impl Session {
             .as_deref()
             .ok_or("the clip has no Bro Amp settings")?;
         clips::check_amp(snapshot)?;
+        let pedals = &entry.clip.props.pedals;
+        if rig {
+            clips::check_pedals(pedals)?;
+            let current = self.track_pedals(track, slot)?;
+            let layout = |p: &Pedal| (p.slot, p.plugin.clone());
+            if !current.iter().map(layout).eq(pedals.iter().map(layout)) {
+                return Err("match the stored amp and pedal order before recalling".into());
+            }
+        }
         if row.notes.is_some()
             || entry
                 .places()
                 .map(|&(i, j)| &self.tracks[i].clips[j])
                 .chain(entry.loose.iter().map(|&j| &self.loose[j]))
-                .any(|c| c.props.amp.as_deref() != Some(snapshot))
+                .any(|c| {
+                    c.props.amp.as_deref() != Some(snapshot) || (rig && c.props.pedals != *pedals)
+                })
         {
             return Err("choose an audio clip with matching settings at every placement".into());
         }
-        self.tracks[track].inserts[slot].params = snapshot.clone();
+        let (snapshot, pedals) = (snapshot.clone(), pedals.clone());
+        let inserts = &mut self.tracks[track].inserts;
+        inserts[slot].params = snapshot;
+        if rig {
+            for p in pedals.iter() {
+                inserts[p.slot].params = p.params.clone();
+                inserts[p.slot].bypass = p.bypass;
+            }
+        }
         Ok(())
     }
     fn edit_listed(&mut self, rows: &BTreeSet<Row>, change: impl Fn(&mut Clip)) -> Result<()> {
