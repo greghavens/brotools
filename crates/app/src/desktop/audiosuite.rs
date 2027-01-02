@@ -1259,7 +1259,10 @@ impl Studio {
             return Err(no.into());
         }
         if groups.len() > 1
-            && (self.hosts.is_asking() || self.original.is_some() || self.unwritten.is_some())
+            && (self.hosts.is_asking()
+                || self.collection.is_some()
+                || self.original.is_some()
+                || self.unwritten.is_some())
         {
             return Err("Finish saving and use a native session for print sets".into());
         }
