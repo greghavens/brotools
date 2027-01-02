@@ -158,7 +158,9 @@ fn time_shift_has_independent_pitch_and_speed_and_coherent_inputs() -> Result<()
         let (_, data) = read(&files[0]);
         assert_eq!(data.len(), frames as usize * 2);
         let mid = data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .skip(3000)
             .take(frames as usize - 6000)
             .map(|f| f[0])
@@ -168,7 +170,9 @@ fn time_shift_has_independent_pitch_and_speed_and_coherent_inputs() -> Result<()
         assert!((hz - expected).abs() < 3., "{mode:?} {hz}");
         if shift.linked {
             assert!(
-                data.chunks_exact(2)
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
                     .all(|p| (p[0] + 2. * p[1]).abs() < 1e-5)
             );
         }
@@ -314,7 +318,7 @@ fn time_fit_keeps_pitch_attacks_and_stereo_alignment() -> Result<()> {
         assert!(c.props.events.contains(&((length + 2) / 4)));
         let (channels, data) = read(&files[0]);
         assert_eq!((channels, data.len()), (2, length as usize * 2));
-        assert!(data.chunks_exact(2).all(|f| f[0] == -f[1]));
+        assert!(data.as_chunks::<2>().0.iter().all(|f| f[0] == -f[1]));
         assert!((data[0] - 0.9).abs() < 0.001);
         assert!((data[data.len() - 2] - 0.9).abs() < 0.001);
         let mono: Vec<_> = data.iter().step_by(2).copied().collect();
