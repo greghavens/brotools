@@ -507,7 +507,9 @@ pub(super) fn import(
                     frames,
                     offset: 0,
                     channels: Channels::Whole,
-                    nested: !wide,
+                    // A group can address nested mono slots. Each side still
+                    // has to resolve to one continuous recording below.
+                    nested: true,
                     visited: BTreeSet::new(),
                     depth: 0,
                 };
