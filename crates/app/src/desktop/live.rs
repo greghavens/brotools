@@ -110,6 +110,7 @@ impl Punches {
 #[derive(Default)]
 pub(super) struct Tape {
     pub mode: Mode,
+    pub follow_destructive: bool,
     /// The next Play records.
     pub ready: bool,
     pub live: Option<Live>,
@@ -1551,6 +1552,12 @@ impl Studio {
                             notes.push(format!("{name}: the take is a clip of its own, {e}"));
                         }
                     }
+                }
+                if self.tape.follow_destructive
+                    && !inside.is_empty()
+                    && let Some(live) = live
+                {
+                    overwrite::follow(&mut next, &inside, &live.woven);
                 }
                 let single = new.iter().filter(|(t, _)| !inside.contains(t));
                 let single = single.cloned().collect::<Vec<_>>();

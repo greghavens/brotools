@@ -429,6 +429,10 @@ impl Studio {
                         self.tape.mode = if on { mode } else { live::Mode::Normal };
                     }
                 }
+                if self.tape.mode==live::Mode::Destructive {
+                    ui.add_enabled(still,egui::Checkbox::new(&mut self.tape.follow_destructive,"Update Other Clips of Recording"))
+                        .on_hover_text("Use the combined recording for matching editable clips in this session, including the Clip List.");
+                }
                 let on = self.rolls.on == [true; 2];
                 let both = egui::Button::new("Pre/Post-Roll").selected(on);
                 if ui

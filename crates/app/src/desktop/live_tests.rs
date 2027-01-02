@@ -328,6 +328,14 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
     }
     let first = [1, 3].map(|t| desk.clips(t)[0].clone());
     let old = first.each_ref().map(|c| desk.audio(c));
+    desk.studio.tape.follow_destructive = true;
+    let mut copy = first[0].clone();
+    copy.start = 0;
+    copy.offset = 3000;
+    copy.frames = 900;
+    let mut locked = copy.clone();
+    locked.props.lock.edit = true;
+    desk.studio.doc.as_mut().unwrap().loose = vec![copy.clone(), locked.clone()];
     let mut span = tools::Span::new(1, 5000);
     span.extend(1, 9000);
     desk.studio.span = Some(span);
@@ -348,11 +356,16 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
         assert!(now[2000..6000] != old[n][2000..6000]);
         assert!(desk.audio(&first[n]) == old[n]);
     }
+    let loose = &desk.studio.doc.as_ref().unwrap().loose;
+    assert_eq!(loose[0].media, desk.clips(1)[0].media);
+    assert_eq!((loose[0].offset, loose[0].frames), (3000, 900));
+    assert_eq!(loose[1], locked);
     let music = desk.music[5500..9000].iter().map(|m| m[0]);
     let now = desk.audio(&desk.clips(1)[0]);
     assert!(now[2500..6000].iter().copied().eq(music));
     desk.studio.run(Action::Undo(false))?;
     assert_eq!([1, 3].map(|t| desk.clips(t)[0].clone()), first);
+    assert_eq!(desk.studio.doc.as_ref().unwrap().loose[0], copy);
     // Past the end it makes the clip longer.
     let end = first[0].start + first[0].frames;
     let mut span = tools::Span::new(1, end - 1000);
