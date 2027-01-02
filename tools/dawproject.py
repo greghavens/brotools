@@ -749,7 +749,7 @@ def side_levels(curve, volume, side):
         require(last - frame < 2 or a == c or b == d,
                 "print overlapping linear volume and balance ramps before splitting")
         push(frame, start, start == c * d)
-        if start != c * d and (curve[pan]["step"] or volume[level]["step"]):
+        if start != c * d and (curve[pan]["step"] or volume[level]["step"] or end - frame == 2):
             push(last, c * d, True)
     return out
 
