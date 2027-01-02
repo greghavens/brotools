@@ -244,15 +244,17 @@ pub enum Axis {
     Center,
     Lfe,
     Width,
+    Object,
 }
 impl Axis {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Front,
         Self::Depth,
         Self::Height,
         Self::Center,
         Self::Lfe,
         Self::Width,
+        Self::Object,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -262,6 +264,7 @@ impl Axis {
             Self::Center => "pan center %",
             Self::Lfe => "pan LFE",
             Self::Width => "pan width",
+            Self::Object => "Object/Bus",
         }
     }
 }
@@ -288,7 +291,7 @@ pub struct Surround {
     pub lines: BTreeMap<Axis, Points>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub suspended: BTreeSet<Axis>,
-    /// Only its part of the LFE is wanted, as the rest is in a file by itself.
+    /// Keep only LFE in the bed during passages routed to an object.
     #[serde(skip)]
     pub bare: bool,
 }
@@ -321,6 +324,19 @@ impl Surround {
             && self.points.windows(2).all(|p| p[0].frame < p[1].frame)
             && (self.points.is_empty() || self.lines.is_empty())
             && self.lines.values().all(|l| automation::valid(l, 1.))
+            && self
+                .lines
+                .get(&Axis::Object)
+                .is_none_or(|l| l.iter().all(|p| p.step && (p.gain == 0. || p.gain == 1.)))
+    }
+    /// None for a bed, an empty line for a fixed object, or the step gains
+    /// for the object's channel. The bed keeps the complement in feed().
+    pub(super) fn object_gains(&self, off: bool) -> Option<Points> {
+        let points = self.line(Axis::Object);
+        if off || self.suspended.contains(&Axis::Object) || points.is_empty() {
+            return self.object.then(Points::default);
+        }
+        points.iter().any(|p| p.gain == 1.).then_some(points)
     }
     /// Whether anything of it moves.
     pub fn is_ridden(&self) -> bool {
@@ -329,6 +345,9 @@ impl Surround {
     /// Where a control stands without its points, from zero to one. Left is up, as on
     /// other pans.
     pub fn spot(&self, axis: Axis) -> f32 {
+        if axis == Axis::Object {
+            return f32::from(u8::from(self.object));
+        }
         Self::spot_of(axis, &self.at, [self.center, self.lfe, self.width])
     }
     fn spot_of(axis: Axis, at: &Position, [center, lfe, width]: [f32; 3]) -> f32 {
@@ -339,6 +358,7 @@ impl Surround {
             Axis::Center => center,
             Axis::Lfe => lfe,
             Axis::Width => width,
+            Axis::Object => 0.,
         }
     }
     pub fn set_spot(&mut self, axis: Axis, spot: f32) {
@@ -350,11 +370,12 @@ impl Surround {
             Axis::Center => self.center = spot,
             Axis::Lfe => self.lfe = spot,
             Axis::Width => self.width = spot,
+            Axis::Object => self.object = spot >= 0.5,
         }
     }
     /// The points of one control.
     pub fn line(&self, axis: Axis) -> Points {
-        let level = [Axis::Center, Axis::Lfe, Axis::Width].contains(&axis);
+        let level = [Axis::Center, Axis::Lfe, Axis::Width, Axis::Object].contains(&axis);
         if self.points.is_empty() || level {
             return self.lines.get(&axis).cloned().unwrap_or_default();
         }
@@ -366,7 +387,17 @@ impl Surround {
         self.points.iter().map(point).collect()
     }
     /// Gives one control these points. The others keep theirs, from now on for themselves.
-    pub fn set_line(&mut self, axis: Axis, points: Points) {
+    pub fn set_line(&mut self, axis: Axis, mut points: Points) {
+        if axis == Axis::Object
+            && points
+                .iter()
+                .any(|p| !p.step || (p.gain != 0. && p.gain != 1.))
+        {
+            for p in Arc::make_mut(&mut points) {
+                p.gain = f32::from(u8::from(p.gain >= 0.5));
+                p.step = true;
+            }
+        }
         self.part();
         match points.is_empty() {
             true => self.lines.remove(&axis),
@@ -407,6 +438,7 @@ impl Surround {
     /// It stays as it is at this frame. Its points are kept for later.
     pub(super) fn settle(&mut self, frame: u64) {
         let own = self.now(frame);
+        self.object = own.object;
         (self.at, self.center, self.lfe, self.width) = (own.at, own.center, own.lfe, own.width);
     }
     pub(super) fn rest_suspended(&mut self) {
@@ -623,17 +655,39 @@ impl Session {
                 if track.is_master() || track.is_control() {
                     continue;
                 }
-                let object =
-                    track.has_place() && track.props.surround.as_ref().is_some_and(|s| s.object);
-                if !object && track.routing.output.as_ref() == Some(&name) {
-                    track.routing.output = Some(bed_name.clone());
-                }
                 // Sends are part of the bed, even on an object track.
                 for send in &mut track.routing.sends {
                     if send.bus == name {
                         send.bus.clone_from(&bed_name);
                     }
                 }
+                if track.routing.output.as_ref() != Some(&name) {
+                    continue;
+                }
+                let gains = track
+                    .props
+                    .surround
+                    .as_deref()
+                    .filter(|_| track.has_place())
+                    .and_then(|s| s.object_gains(track.is_automation_off()));
+                if let Some(gains) = gains {
+                    if gains.is_empty() {
+                        continue;
+                    }
+                    // During object passages play directly at the new layout.
+                    // Keep the LFE in the original speaker bed throughout.
+                    let mut send = whole(track, name.clone());
+                    send.gain_points = gains;
+                    if let Some(own) = &mut track.props.surround {
+                        let mut object = own.clone();
+                        object.set_line(Axis::Lfe, Default::default());
+                        object.lfe = 0.;
+                        send.surround = Some(object);
+                        own.bare = true;
+                    }
+                    track.routing.sends.push(send);
+                }
+                track.routing.output = Some(bed_name.clone());
             }
         }
         doc.bounce_mix(project, pool, options, reserved, watch)
@@ -660,7 +714,7 @@ impl Session {
             let lfe = if side == 0. { own.lfe } else { own.lfe * 0.5 };
             let mut all = layout.gains(&at, own.center, lfe);
             for (n, gain) in all.iter_mut().enumerate() {
-                *gain *= f32::from(u8::from(!own.bare || n == LFE));
+                *gain *= f32::from(u8::from(!own.bare || !own.object || n == LFE));
             }
             all
         };
