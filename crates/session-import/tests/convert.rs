@@ -89,6 +89,9 @@ fn portable_project_keeps_the_export_and_track_order() -> Result<()> {
         let error = convert(&unsupported, input.path(), &folder).unwrap_err();
         assert!(error.to_string().contains("OMF import"), "{error}");
         assert!(!folder.exists());
+        let opened = brotools_session_import::open(&unsupported, &Default::default());
+        assert!(matches!(opened, Err(e) if e.to_string().contains("OMF import")));
+        assert!(!input.path().join("edit - Bro Tools").exists());
         assert_eq!(fs::read_to_string(unsupported)?, TEXT);
     }
     fs::write(&info, TEXT)?;
