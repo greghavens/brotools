@@ -1,7 +1,8 @@
 //! Whole-clip alternate takes. Searching uses in-session information only.
 use super::*;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MatchTime {
     Overlap,
     Start,
@@ -10,7 +11,8 @@ pub enum MatchTime {
     Within,
     Any,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatchCriteria {
     /// Current track and all its playlists. A recording track ID is not inferred.
     pub family: bool,
