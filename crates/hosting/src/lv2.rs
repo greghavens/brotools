@@ -451,7 +451,7 @@ impl AssetBudget {
         Ok(Some(text))
     }
 
-    // Only a direct state or one named preset sheet next to the manifest.
+    // Only a direct state or one shared preset sheet next to the manifest.
     // The saved session supplies neither a sheet name nor a search path.
     fn sibling(&mut self, root: &Path, uri: &str, key: &str, path: &str) -> Result<Option<String>> {
         use sha2::{Digest, Sha256};
@@ -474,7 +474,7 @@ impl AssetBudget {
         facts.read("manifest.ttl", &text)?;
         let mut hash = Sha256::new();
         if !declares(&facts, uri, key, relative) {
-            let Some((preset, name)) = preset_sheet(&facts, uri) else {
+            let Some((presets, name)) = preset_sheet(&facts, uri) else {
                 return Ok(None);
             };
             let Some(sheet) = self.metadata(parent, bundle, &name)? else {
@@ -482,7 +482,10 @@ impl AssetBudget {
             };
             let mut body = Facts::default();
             body.read(&name, &sheet)?;
-            if !declares_state(&body, &preset, uri, key, relative, &name) {
+            if !presets
+                .iter()
+                .any(|preset| declares_state(&body, preset, uri, key, relative, &name))
+            {
                 return Ok(None);
             }
             // Leave direct manifest digests byte-compatible with older sessions.
@@ -617,26 +620,38 @@ fn applies(facts: &Facts, preset: &Term, uri: &str) -> bool {
     matches!(single(facts.of(preset, &core("appliesTo"))), Some(Term::Name(n)) if &**n == uri)
 }
 
-fn preset_sheet(facts: &Facts, uri: &str) -> Option<(Term, std::sync::Arc<str>)> {
-    let mut candidates = facts
-        .all_of(PRESET)
-        .into_iter()
-        .filter(|subject| applies(facts, subject, uri));
-    let preset = candidates.next()?;
-    if candidates.next().is_some()
-        || !matches!(preset, Term::Name(_))
-        || facts.of(&preset, STATE).next().is_some()
-    {
-        return None;
+fn preset_sheet(facts: &Facts, uri: &str) -> Option<(Vec<Term>, std::sync::Arc<str>)> {
+    let mut presets = facts.all_of(PRESET);
+    let target = core("appliesTo");
+    presets.retain(|subject| {
+        facts
+            .of(subject, &target)
+            .any(|value| matches!(value, Term::Name(n) if &**n == uri))
+    });
+    let mut sheet = None;
+    for preset in &presets {
+        if !matches!(preset, Term::Name(_))
+            || !applies(facts, preset, uri)
+            || facts.of(preset, STATE).next().is_some()
+        {
+            return None;
+        }
+        let Term::Name(name) = single(facts.of(preset, SEE_ALSO))? else {
+            return None;
+        };
+        // Never probe a series of files to find a match. Establish the
+        // common bank document before opening it once under the shared cap.
+        if sheet.is_some_and(|previous| previous != name) {
+            return None;
+        }
+        sheet = Some(name);
     }
-    let Term::Name(name) = single(facts.of(&preset, SEE_ALSO))? else {
-        return None;
-    };
-    (direct(name, 255, 1)
+    let name = sheet?.clone();
+    (direct(&name, 255, 1)
         && name.ends_with(".ttl")
-        && &**name != ".ttl"
+        && &*name != ".ttl"
         && !name.eq_ignore_ascii_case("manifest.ttl"))
-    .then(|| (preset, name.clone()))
+    .then_some((presets, name))
 }
 
 fn declares(facts: &Facts, uri: &str, key: &str, path: &str) -> bool {
@@ -769,7 +784,49 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
         fs::write(&manifest, invalid)?;
         assert!(restore(uri, key, &indirect).is_err());
     }
+    // Two presets can share a file. Only the second names this asset.
+    let chorus = declaration
+        .replace("urn:test:bank", "urn:test:chorus")
+        .replace("tone.wav", "other.wav");
+    let other = index.replace("urn:test:bank", "urn:test:chorus");
+    let bank_index = format!("{other}\n{index}");
+    fs::write(&manifest, &bank_index)?;
+    fs::write(&sheet, format!("{chorus}\n{declaration}"))?;
+    let grouped = AssetBudget::default()
+        .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+        .ok_or("missing second preset in a shared document")?;
+    assert_eq!(restore(uri, key, &grouped)?, absolute_path(&bank)?);
+    // A state on an undeclared subject cannot supply the missing property.
+    fs::write(
+        &sheet,
+        format!(
+            "{chorus}\n{}",
+            declaration.replace("urn:test:bank", "urn:test:ghost")
+        ),
+    )?;
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+            .is_none()
+    );
+    fs::write(&sheet, format!("{chorus}\n{declaration}"))?;
+    fs::write(
+        &manifest,
+        bank_index.replacen("<urn:test:unit>", "<urn:test:unit>, <urn:test:other>", 1),
+    )?;
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+            .is_none()
+    );
+    fs::write(&manifest, bank_index.replacen("tone.ttl", "other.ttl", 1))?;
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+            .is_none()
+    );
     fs::write(&manifest, index)?;
+    fs::write(&sheet, declaration)?;
     let mut limit = AssetBudget {
         files: 2,
         bytes: 1 << 20,
