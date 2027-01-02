@@ -173,16 +173,37 @@ fn direct_mono(source: &Session, staged: &Session, home: &Path) -> bool {
     {
         return false;
     }
+    // A stereo pair opens through a bus named for its strip. Neither
+    // the bus nor its two generated channel labels can be ambiguous.
+    let mut uses = BTreeMap::new();
+    for t in &staged.tracks {
+        *uses.entry(t.name.trim().to_lowercase()).or_insert(0usize) += 1;
+    }
     let mut checked = BTreeSet::new();
     staged.tracks.iter().all(|t| {
-        t.pan.is_some_and(|p| p.right.is_none())
-            && t.clips.iter().all(|c| {
-                c.right.is_none()
-                    && c.props.channel.is_none()
-                    && (!checked.insert(&c.media)
-                        || brotools_engine::inspect_wav(&home.join(&c.media))
-                            .is_ok_and(|(spec, _)| spec.channels == 1))
-            })
+        let Some(pan) = t.pan else { return false };
+        let width = 1 + u16::from(pan.right.is_some());
+        if width == 2 {
+            let name = t.name.trim().to_lowercase();
+            if t.name.trim() != t.name
+                || name.is_empty()
+                || name == "master"
+                || t.name.len() > names::LONGEST
+                || t.name.contains(char::is_control)
+                || uses[&name] != 1
+                || uses.contains_key(&format!("{name} · l"))
+                || uses.contains_key(&format!("{name} · r"))
+            {
+                return false;
+            }
+        }
+        t.clips.iter().all(|c| {
+            c.right.is_none()
+                && c.props.channel.is_none()
+                && (!checked.insert((&c.media, width))
+                    || brotools_engine::inspect_wav(&home.join(&c.media))
+                        .is_ok_and(|(spec, _)| spec.channels == width))
+        })
     })
 }
 
