@@ -138,7 +138,8 @@ struct Slice {
 
 struct Source<'a> {
     at: u64,
-    info: &'a Object,
+    mob: &'a Mob,
+    slot_id: u32,
     offset: u64,
     frames: u64,
     rate: u32,
@@ -301,19 +302,13 @@ impl Catalog {
             }
             match mob.info.kind {
                 0x37 => {
-                    if slot.segment.kind != 0x11
-                        || mob
-                            .slots
-                            .iter()
-                            .filter(|s| s.segment.audio().unwrap_or(true))
-                            .count()
-                            != 1
-                    {
+                    if slot.segment.kind != 0x11 {
                         return Err("unsupported AAF file source or channel mapping".into());
                     }
                     return Ok(vec![Source {
                         at: 0,
-                        info: &mob.info,
+                        mob,
+                        slot_id: index,
                         offset,
                         frames,
                         rate: hz,
@@ -495,7 +490,8 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                     }
                     for Source {
                         at,
-                        info: src,
+                        mob,
+                        slot_id,
                         offset,
                         frames,
                         rate: media_rate,
@@ -508,17 +504,19 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                                     .into(),
                             );
                         }
-                        let id = src.id(0x4401)?;
-                        let index = match resolved.get(&id) {
+                        let id = mob.info.id(0x4401)?;
+                        let key = (id, slot_id);
+                        let index = match resolved.get(&key) {
                             Some(&index) => index,
                             None => {
                                 let index = files.extract(
                                     &mut file,
-                                    src,
+                                    mob,
+                                    slot_id,
                                     catalog.streams.get(&id),
                                     media_rate,
                                 )?;
-                                resolved.insert(id, index);
+                                resolved.insert(key, index);
                                 index
                             }
                         };
