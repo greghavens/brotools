@@ -2152,7 +2152,8 @@ fn freezing_inputs_preserves_mixed_delays_on_a_processed_bus() -> Result<()> {
         *doc = before.clone();
     };
     b.doc.tracks[1].inserts.push(Insert::new("verb"));
-    rejected(&mut b.doc);
+    assert_eq!(b.doc.freezable_bus_inputs(2), Some(vec![0, 1]));
+    b.doc = before.clone();
     b.doc.tracks[0].routing.sends.push(send("Bus", 1., true));
     rejected(&mut b.doc);
     b.doc.set_hidden(&BTreeSet::from([0]), true)?;
@@ -2180,6 +2181,63 @@ fn freezing_inputs_preserves_mixed_delays_on_a_processed_bus() -> Result<()> {
     b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
     alike(&live, &b.play(1.2)?);
     alike(&loops, &heard_in_loop(&b)?);
+    b.doc.unfreeze_tracks(&BTreeSet::from([0, 1]));
+    assert_eq!(b.doc, before);
+    Ok(())
+}
+#[test]
+fn delayed_input_effects_keep_their_memory_at_seeks_and_loops() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("First", 2), ("Other", 1)])?;
+    for (n, t) in b.doc.tracks.iter_mut().enumerate() {
+        t.clips[0].start = 2000 + n as u64 * 2500;
+        t.routing.output = Some("Live".into());
+        t.props.delay.offset = if n == 0 { 120 } else { -135 };
+    }
+    b.doc.tracks[0].inserts.push(Insert::new("verb"));
+    b.doc.tracks[0]
+        .inserts
+        .push(stepped("trim", "gain", &[(0, -6.), (21_510, -2.)]));
+    b.doc.tracks[1].inserts.push(with("trim", &[("gain", -5.)]));
+    let mut bus = Track::auxiliary("Live".into());
+    bus.inserts
+        .push(with("comp", &[("threshold", -21.), ("ratio", 4.)]));
+    b.doc.tracks.push(bus);
+    let before = b.doc.clone();
+    let seek = |b: &Bench| -> Result<Vec<Frame>> {
+        let mut p = b.doc.prepare(&b.project)?;
+        p.play();
+        p.render(&mut [[0.; 2]; 1024]);
+        p.seek(15337);
+        let late = p.latency();
+        let mut out = vec![[0.; 2]; 4096 + late];
+        p.render(&mut out);
+        Ok(out.split_off(late))
+    };
+    let live = b.play(2.)?;
+    let looped = heard_in_loop(&b)?;
+    let late = seek(&b)?;
+    let inputs = b.doc.freezable_bus_inputs(2).unwrap();
+    let freeze = |b: &mut Bench, group: &[usize]| {
+        b.doc.freeze_bus_inputs(
+            &b.project,
+            &mut b.pool,
+            2,
+            group,
+            &Reserved::default(),
+            &Watch::default(),
+        )
+    };
+    assert!(freeze(&mut b, &[1]).is_err());
+    assert_eq!(b.doc, before);
+    freeze(&mut b, &inputs)?;
+    assert!(!b.doc.tracks[0].holds_insert(0));
+    assert!(!b.doc.tracks[0].holds_insert(1));
+    assert!(b.doc.tracks[1].holds_insert(0));
+    assert_eq!(b.doc.tracks[2], before.tracks[2]);
+    b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
+    alike(&live, &b.play(2.)?);
+    alike(&looped, &heard_in_loop(&b)?);
+    alike(&late, &seek(&b)?);
     b.doc.unfreeze_tracks(&BTreeSet::from([0, 1]));
     assert_eq!(b.doc, before);
     Ok(())
@@ -2217,7 +2275,7 @@ fn nested_freeze_inputs_follow_cumulative_offsets() -> Result<()> {
     assert_eq!(inputs, [0, 1, 2]);
     let before = b.doc.clone();
     b.doc.tracks[1].inserts.push(Insert::new("verb"));
-    assert_eq!(b.doc.freezable_bus_inputs(4), None);
+    assert_eq!(b.doc.freezable_bus_inputs(4), Some(vec![0, 1, 2]));
     b.doc = before.clone();
     b.doc.tracks[3].routing.sends.push(send("Hall", 1., true));
     assert_eq!(b.doc.freezable_bus_inputs(4), None);
