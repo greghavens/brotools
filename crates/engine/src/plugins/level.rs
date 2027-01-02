@@ -272,6 +272,8 @@ pub fn limiter_frames(rate: f64) -> usize {
 const WHOLE: f64 = (1u64 << 40) as f64;
 /// Brick wall limiter. The gain reaches each peak before the peak arrives.
 pub struct Limiter {
+    dither: super::tools::Dither,
+    output: Option<f32>,
     rate: f64,
     span: usize,
     push: f64,
@@ -300,6 +302,8 @@ impl Limiter {
         Self {
             rate,
             span,
+            dither: super::tools::Dither::new(),
+            output: None,
             push: 1.,
             ceiling: 1.,
             character: 0.,
@@ -373,6 +377,14 @@ impl Limiter {
                 });
             }
         }
+        if let Some(top) = self.output {
+            self.dither.run(audio, None);
+            if self.mix == 1. && !self.listen {
+                for sample in audio.iter_mut().flatten() {
+                    *sample = sample.clamp(-top, top);
+                }
+            }
+        }
         if most < 1. - 1e-9 {
             db(most) as f32
         } else {
@@ -391,6 +403,19 @@ impl Process for Limiter {
         self.auto = p[4] > 0.5;
         self.mix = v(5) / 100.;
         self.listen = p[6] > 0.5;
+        let was = self.output.is_some();
+        self.output = (p[8] > 0.5).then(|| {
+            self.dither.set(&[p[10], p[9]]);
+            let bits = [16, 18, 20, 24][(p[10] as usize).min(3)];
+            let steps = f64::from(1u32 << (bits - 1));
+            ((self.ceiling * steps).floor() / steps) as f32
+        });
+        if was && self.output.is_none() {
+            self.dither.reset();
+        }
+    }
+    fn seat(&mut self, pair: usize) {
+        self.dither.seat(pair);
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         self.each(audio, None)
@@ -403,6 +428,7 @@ impl Process for Limiter {
         self.each(audio, Some(beside))
     }
     fn reset(&mut self) {
+        self.dither.reset();
         for between in self.more.iter_mut().chain([&mut self.between]) {
             between.past = [[0.; TAPS]; 2];
         }
