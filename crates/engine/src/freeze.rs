@@ -231,7 +231,7 @@ impl Session {
         let used = used.map(|f| f.made).max().unwrap_or_default();
         Ok(now.max(used.checked_add(1).ok_or("freeze limit")?))
     }
-    /// The direct audio inputs of a mixed-delay stereo aux. Freezing them
+    /// The audio inputs of a mixed-delay stereo aux, including static sends. Freezing them
     /// separately keeps their delay lines and the actual bus processing live.
     /// Offer the entire input set or none, never just the eligible subset.
     pub fn freezable_bus_inputs(&self, bus: usize) -> Option<Vec<usize>> {
@@ -240,7 +240,6 @@ impl Session {
             self.is_shown(i)
                 && t.frozen.is_none()
                 && t.take.is_none()
-                && t.routing.sends.is_empty()
                 && t.routing.pair.is_none()
                 && t.routing.wide.is_none()
                 && t.props.surround.is_none()
@@ -252,6 +251,7 @@ impl Session {
         if !self.is_compensated()
             || aux.kind() != Kind::Auxiliary
             || !simple(bus, aux)
+            || !aux.routing.sends.is_empty()
             || aux.routing.output.is_some()
             || aux.pan.is_some_and(|p| p.right.is_none())
             || !aux.clips.is_empty()
@@ -262,11 +262,24 @@ impl Session {
         let mut inputs = Vec::new();
         let mut offsets = BTreeSet::new();
         for (i, t) in self.tracks.iter().enumerate() {
-            if t.routing.sends.iter().any(|send| send.bus == aux.name) {
-                return None;
-            }
-            if t.routing.output.as_ref() != Some(&aux.name) {
+            let direct = t.routing.output.as_ref() == Some(&aux.name);
+            let sends = &t.routing.sends;
+            if !direct && !sends.iter().any(|send| send.bus == aux.name) {
                 continue;
+            }
+            // Freeze the source once. Its dry master feed and every send stay
+            // on that strip, including pre-fader sends on muted tracks.
+            if !sends.is_empty()
+                && (t.routing.output.is_some()
+                    || sends.iter().any(|s| {
+                        s.bus != aux.name
+                            || s.rides()
+                            || s.surround.is_some()
+                            || s.still.is_some()
+                            || !s.suspended.is_empty()
+                    }))
+            {
+                return None;
             }
             self.source(i).ok()?;
             let delay = t.props.delay;
