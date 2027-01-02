@@ -1,4 +1,4 @@
-//! Optional external mono BWF search. Confirm a channel before editing a guide.
+//! Optional external BWF search. Confirm a channel before editing a guide.
 use super::*;
 use brotools_engine::{Clip, FieldMatches, Watch};
 use std::{sync::Arc, thread, time::Duration};
@@ -192,7 +192,8 @@ impl Search {
                 egui::ScrollArea::vertical().max_height(260.).show_rows(ui,height,rows.len(),|ui,range|{
                     for &(index,file,offset) in &rows[range] {
                         let name=file.file_name().unwrap_or_default().to_string_lossy();
-                        ui.selectable_value(&mut self.selected,Some(index),format!("{name} · offset {offset} samples"));
+                        let side=match found.side(index){Some(0)=>" · Left",Some(1)=>" · Right",_=>""};
+                        ui.selectable_value(&mut self.selected,Some(index),format!("{name}{side} · offset {offset} samples"));
                     }
                 });
             }else{
