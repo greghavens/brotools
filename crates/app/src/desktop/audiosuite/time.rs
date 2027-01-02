@@ -46,50 +46,82 @@ impl Form {
     fn by_ratio(&mut self, r: f64) {
         self.length(self.frames() as f64 * r)
     }
-    fn controls(&mut self, ui: &mut egui::Ui, doc: &Session, bars: &rulers::Bars<'_>) {
+    fn grid(&mut self, ui: &mut egui::Ui, doc: &Session, bars: &rulers::Bars<'_>) {
         let (from, to) = (self.source.start, self.source.end);
         let hz = f64::from(self.rate);
         let limits = self.limits();
-        egui::Grid::new("time-fit").spacing([18.,6.]).show(ui,|ui|{
-            ui.label("");
-            ui.strong("Source");
-            ui.strong("Destination");
-            ui.end_row();
-            ui.label("Samples");
-            ui.label(self.frames().to_string());
-            ui.add(egui::DragValue::new(&mut self.fit.frames).range(limits.start..=limits.end));
-            ui.end_row();
-            ui.label("Seconds");
-            ui.label(format!("{:.6}",self.frames() as f64/hz));
-            let mut seconds=self.fit.frames as f64/hz;
-            if ui.add(egui::DragValue::new(&mut seconds).range(limits.start as f64/hz..=limits.end as f64/hz).speed(0.001).fixed_decimals(6)).changed(){
-                self.length(seconds*hz);
-            }
-            ui.end_row();
-            ui.label("Bars | Beats");
-            ui.label(bars.length(from,to));
-            ui.label(bars.length(from,from+self.fit.frames));
-            ui.end_row();
-            ui.label("Start → Stop");
-            let tc=&doc.timecode;
-            ui.label(tc.show(from,self.rate));
-            let mut stop=from+self.fit.frames;
-            if ui.add(egui::DragValue::new(&mut stop).range((from+limits.start)..=(from+limits.end))
-                .speed(hz/f64::from(tc.rate.count()))
-                .custom_formatter(|value,_|tc.show(value.round() as u64,self.rate))
-                .custom_parser(|s|tc.sample(s,self.rate).map(|n|n as f64))).changed(){
-                    self.fit.frames=stop-from;
-            }
-            ui.end_row();
-            ui.label("Tempo (BPM)");
-            ui.add(egui::DragValue::new(&mut self.bpm).speed(0.1).fixed_decimals(3).range(0.001..=60000000.).clamp_existing_to_range(false))
-                .on_hover_text("Source tempo starts at the selection’s first beat. Adjust it without changing the session tempo map.");
-            let mut tempo=self.tempo();
-            if ui.add(egui::DragValue::new(&mut tempo).speed(0.1).fixed_decimals(3).range(self.bpm/4.0..=self.bpm*4.)).changed(){
-                self.by_tempo(tempo);
-            }
-            ui.end_row();
-        });
+
+        ui.label("");
+        ui.strong("Source");
+        ui.strong("Destination");
+        ui.end_row();
+        ui.label("Samples");
+        ui.label(self.frames().to_string());
+        ui.add(egui::DragValue::new(&mut self.fit.frames).range(limits.start..=limits.end));
+        ui.end_row();
+        ui.label("Seconds");
+        ui.label(format!("{:.6}", self.frames() as f64 / hz));
+        let mut seconds = self.fit.frames as f64 / hz;
+        if ui
+            .add(
+                egui::DragValue::new(&mut seconds)
+                    .range(limits.start as f64 / hz..=limits.end as f64 / hz)
+                    .speed(0.001)
+                    .fixed_decimals(6),
+            )
+            .changed()
+        {
+            self.length(seconds * hz);
+        }
+        ui.end_row();
+        ui.label("Bars | Beats");
+        ui.label(bars.length(from, to));
+        ui.label(bars.length(from, from + self.fit.frames));
+        ui.end_row();
+        ui.label("Start → Stop");
+        let tc = &doc.timecode;
+        ui.label(tc.show(from, self.rate));
+        let mut stop = from + self.fit.frames;
+        if ui
+            .add(
+                egui::DragValue::new(&mut stop)
+                    .range((from + limits.start)..=(from + limits.end))
+                    .speed(hz / f64::from(tc.rate.count()))
+                    .custom_formatter(|value, _| tc.show(value.round() as u64, self.rate))
+                    .custom_parser(|s| tc.sample(s, self.rate).map(|n| n as f64)),
+            )
+            .changed()
+        {
+            self.fit.frames = stop - from;
+        }
+        ui.end_row();
+        ui.label("Tempo (BPM)");
+        ui.add(
+            egui::DragValue::new(&mut self.bpm)
+                .speed(0.1)
+                .fixed_decimals(3)
+                .range(0.001..=60000000.)
+                .clamp_existing_to_range(false),
+        )
+        .on_hover_text("Adjust the source tempo without changing the session tempo map.");
+        let mut tempo = self.tempo();
+        if ui
+            .add(
+                egui::DragValue::new(&mut tempo)
+                    .speed(0.1)
+                    .fixed_decimals(3)
+                    .range(self.bpm / 4.0..=self.bpm * 4.),
+            )
+            .changed()
+        {
+            self.by_tempo(tempo);
+        }
+        ui.end_row();
+    }
+    fn controls(&mut self, ui: &mut egui::Ui, doc: &Session, bars: &rulers::Bars<'_>) {
+        egui::Grid::new("time-fit")
+            .spacing([18., 6.])
+            .show(ui, |ui| self.grid(ui, doc, bars));
         ui.separator();
         let mut ratio = self.ratio() * 100.;
         if ui
