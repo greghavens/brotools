@@ -298,20 +298,6 @@ impl Materializer<'_> {
         let path = Path::new("Converted")
             .join(made.file.file_name().ok_or("missing converted file name")?);
         let next = self.assets.len();
-        // Master references above this slot may select individual channels.
-        // At the physical file boundary the whole recording is already in
-        // hand. Only a complete identity map is unambiguous.
-        let terminal =
-            &mob.slots[*mob.indices.get(&slot_id).ok_or("missing AAF file slot")?].segment;
-        if terminal.has(0x1104)
-            || (terminal.has(0x1103)
-                && !matches!(
-                    (spec.channels, terminal.field(0x1103)?),
-                    (1, [1, 0, 0, 0]) | (2, [1, 0, 0, 0, 2, 0, 0, 0])
-                ))
-        {
-            return Err("unsupported terminal AAF file channel selection".into());
-        }
         self.assets.push(Asset {
             path,
             frames,
@@ -573,6 +559,20 @@ impl Materializer<'_> {
             validate_audio(&desc, hz, &dest, linked_name.as_deref(), pcm.as_ref())?;
         if expected.is_some_and(|format| format != spec) {
             return Err("AAF MultipleDescriptor audio format changed during import".into());
+        }
+        // Master references above this slot may select individual channels.
+        // At the physical file boundary the whole recording is already in
+        // hand. Only a complete identity map is unambiguous.
+        let terminal =
+            &mob.slots[*mob.indices.get(&slot_id).ok_or("missing AAF file slot")?].segment;
+        if terminal.has(0x1104)
+            || (terminal.has(0x1103)
+                && !matches!(
+                    (spec.channels, terminal.field(0x1103)?),
+                    (1, [1, 0, 0, 0]) | (2, [1, 0, 0, 0, 2, 0, 0, 0])
+                ))
+        {
+            return Err("unsupported terminal AAF file channel selection".into());
         }
         self.assets.push(Asset {
             path,
