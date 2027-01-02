@@ -31,8 +31,11 @@ pub(super) fn tempos(session: &Session) -> std::result::Result<Tempos, &'static 
         return Err("as continuous tempo interpolation cannot be represented by stepped events");
     }
     let all = score.tempo_events();
-    let steady = matches!(all[..], [(0, _, 500_000)]);
     if session.sample_rate != RATE {
+        // The reader's empty-table clock is exactly half a second per
+        // quarter. Repeated points can use it only for the entire song.
+        let steady = matches!(all.first(), Some((0, _, 500_000)))
+            && all.iter().all(|&(_, _, micros)| micros == 500_000);
         return match (steady, score.start()) {
             (true, 0) => Ok(vec![]),
             (_, 0) => Err("as it is only known for sessions of 48 kHz"),
