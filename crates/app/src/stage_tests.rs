@@ -1595,6 +1595,44 @@ fn insert_changes_fade_both_running_programs_on_every_output() -> Result<()> {
         assert_eq!(next.ctrl.reached(), at + (heard.len() / 4) as u64);
         assert_eq!(last.ctrl.reached(), at);
     }
+    // Remove both a compensated insert and its send. Only the retiring
+    // player has this output, including when the ramp ends mid-block.
+    for block in [32, 127, 480] {
+        let mut desk = Desk::new(4, 0, block, &[])?;
+        let mut doc = sent(desk.dir.path(), &[(output("Cue", 2, true), 0.5)])?;
+        let path = desk.dir.path().join("Steady.brotools");
+        let mut gate = brotools_engine::plugins::Insert::new("gate");
+        gate.params
+            .extend([("look_ahead".into(), 1.), ("range".into(), 0.)]);
+        doc.tracks[0].inserts.push(gate);
+        let old = doc.prepare(&path)?;
+        assert_eq!(old.latency(), 96);
+        let mut playing = desk.out.play(old, None)?;
+        desk.steps(20);
+        doc.tracks[0].inserts.clear();
+        doc.tracks[0].routing.sends.clear();
+        doc.outputs.clear();
+        let next = desk
+            .out
+            .following(doc.prepare(&path)?, &mut playing, true)?;
+        let heard = desk.steps(24);
+        let mut ramp = 0;
+        for frame in heard.chunks_exact(4) {
+            assert!((frame[0] - 1.).abs() < 1e-5 && (frame[1] - 1.).abs() < 1e-5);
+            if ramp > 0 || frame[2] < 0.5 - 1e-5 {
+                ramp += 1;
+            }
+            let want = 0.5 * (1. - (ramp as f32 / 240.).min(1.));
+            for &got in &frame[2..] {
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "block {block} ramp {ramp}: {got} vs {want}"
+                );
+            }
+        }
+        assert!(ramp > 240);
+        assert!(next.ctrl.begun.load(Acquire));
+    }
     Ok(())
 }
 #[test]
