@@ -1828,6 +1828,17 @@ mod tests {
                 saved.last_mut().unwrap().1 = 1.;
                 assert!(told(&apply(&slot(&saved), &mut effect), "Apply to"));
             }
+            let mode = saved
+                .iter_mut()
+                .find(|(id, _)| id.ends_with("_Type_ID"))
+                .unwrap();
+            mode.1 = 99.;
+            let label = if product == "VlCr" {
+                "Change"
+            } else {
+                "Transpose"
+            };
+            assert!(told(&apply(&slot(&saved), &mut effect), label));
         }
         let mut names = vec![];
         for n in 1..=9 {
