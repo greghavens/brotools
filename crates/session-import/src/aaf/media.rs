@@ -20,6 +20,8 @@ pub(super) struct Asset {
     pub mob_id_le: [u8; 32],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slot_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physical_track: Option<u32>,
 }
 
 fn linked(
@@ -216,6 +218,85 @@ fn pcm_header(out: &mut File, desc: &Object, hz: u32, bytes: u64, pcm: &Pcm) -> 
     Ok(())
 }
 
+// AS-01 §§7.6, 7.8 map the SourceMob physical tracks to stereo sides.
+// WAVEFORMATEXTENSIBLE mask 3 fixes interleaving to front left, front right.
+// Admit only a complete canonical fmt + data wave with a PCM subformat.
+fn stereo_channel(
+    input: impl Read,
+    size: u64,
+    out: &mut File,
+    desc: &Object,
+    hz: u32,
+    pcm: &Pcm,
+    track: u32,
+) -> Result<()> {
+    let frames = desc.frames(0x3002)?;
+    let block = pcm.block * 2;
+    let bytes = u32::try_from(
+        frames
+            .checked_mul(u64::from(block))
+            .ok_or("AAF stereo length overflow")?,
+    )?;
+    let riff = bytes
+        .checked_add(60)
+        .ok_or("AAF stereo file exceeds RIFF")?;
+    let rate = hz
+        .checked_mul(block.into())
+        .ok_or("invalid AAF stereo byte rate")?;
+    let mut header = [0; 68];
+    let mut input = io::BufReader::new(input);
+    if size != u64::from(riff) + 8 {
+        return Err("unsupported embedded AAF MultipleDescriptor stream size".into());
+    }
+    input.read_exact(&mut header)?;
+    const PCM_GUID: [u8; 16] = [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
+    if &header[..4] != b"RIFF"
+        || header[4..8] != riff.to_le_bytes()
+        || &header[8..16] != b"WAVEfmt "
+        || header[16..20] != 40u32.to_le_bytes()
+        || header[20..22] != 0xfffeu16.to_le_bytes()
+        || header[22..24] != 2u16.to_le_bytes()
+        || header[24..28] != hz.to_le_bytes()
+        || header[28..32] != rate.to_le_bytes()
+        || header[32..34] != block.to_le_bytes()
+        || header[34..36] != pcm.bits.to_le_bytes()
+        || header[36..38] != 22u16.to_le_bytes()
+        || header[38..40] != pcm.bits.to_le_bytes()
+        || header[40..44] != 3u32.to_le_bytes()
+        || header[44..60] != PCM_GUID
+        || &header[60..64] != b"data"
+        || header[64..] != bytes.to_le_bytes()
+    {
+        return Err(
+            "AAF MultipleDescriptor requires explicit left/right extensible PCM WAVE".into(),
+        );
+    }
+    let mono_bytes = u64::from(bytes / 2);
+    pcm_header(out, desc, hz, mono_bytes, pcm)?;
+    let width = usize::from(pcm.block);
+    let side = match track {
+        1 => 0,
+        2 => width,
+        _ => return Err("invalid AAF stereo physical track".into()),
+    };
+    let mut out = io::BufWriter::new(out);
+    let mut frame = [0; 8];
+    for _ in 0..frames {
+        input.read_exact(&mut frame[..2 * width])?;
+        out.write_all(&frame[side..side + width])?;
+    }
+    if mono_bytes % 2 != 0 {
+        out.write_all(&[0])?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+enum MonoSource {
+    Linked(PathBuf),
+    Embedded(u32),
+}
+
 fn validate_audio(
     desc: &Object,
     hz: u32,
@@ -307,6 +388,7 @@ impl Materializer<'_> {
             mob: format!("{} ({from} Hz to {to} Hz)", original.mob),
             mob_id_le: original.mob_id_le,
             slot_id: original.slot_id,
+            physical_track: original.physical_track,
         });
         Ok(next)
     }
@@ -368,6 +450,7 @@ impl Materializer<'_> {
             mob: format!("{} (frames {offset}..{end})", original.mob),
             mob_id_le: original.mob_id_le,
             slot_id: original.slot_id,
+            physical_track: original.physical_track,
         });
         Ok(path)
     }
@@ -411,20 +494,23 @@ impl Materializer<'_> {
             mob: format!("{} (right, left)", original.mob),
             mob_id_le: original.mob_id_le,
             slot_id: original.slot_id,
+            physical_track: original.physical_track,
         });
         Ok(next)
     }
 
     // A slot ID selects a descriptor, never a byte lane in a shared stream.
-    fn linked_slot(
+    fn mono_slot(
         &mut self,
         file: &mut Container,
         parent: &Object,
         mob: &super::Mob,
         wanted: u32,
         hz: u32,
-    ) -> Result<(Object, PathBuf, hound::WavSpec)> {
-        if parent.has(0x2f01)
+        embedded: bool,
+    ) -> Result<(Object, MonoSource, hound::WavSpec)> {
+        if (embedded && (parent.has(0x3004) || parent.has(0x3005)))
+            || parent.has(0x2f01)
             || parent.has(0x3006)
             || mob.slots.len() != 2
             || parent.rate(0x3001)? != hz
@@ -439,13 +525,14 @@ impl Materializer<'_> {
         let frames = parent.frames(0x3002)?;
         let mut ids = BTreeSet::new();
         let mut files = BTreeSet::new();
+        let mut physical = BTreeSet::new();
         let mut format = None;
         let mut selected = None;
         for path in paths {
             let desc = Object::read(file, path)?;
             if !matches!(desc.kind, 0x48 | 0x2c | 0x26)
                 || !desc.has(0x3006)
-                || !desc.has(0x2f01)
+                || desc.has(0x2f01) == embedded
                 || desc.rate(0x3001)? != hz
                 || desc.frames(0x3002)? != frames
             {
@@ -465,16 +552,43 @@ impl Materializer<'_> {
             {
                 return Err("inconsistent AAF MultipleDescriptor slots".into());
             }
-            let source = linked(file, &desc, self.media, &mut self.origins)?;
-            let pcm = (desc.kind == 0x48)
-                .then(|| pcm_format(&desc, hz))
-                .transpose()?;
-            let (spec, _) = validate_audio(&desc, hz, &source, source.to_str(), pcm.as_ref())?;
-            if spec.channels != 1
-                || *format.get_or_insert(spec) != spec
-                || !files.insert(source.clone())
-            {
-                return Err("AAF MultipleDescriptor requires distinct matching mono files".into());
+            let (source, spec) = if embedded {
+                if id == 0
+                    || desc.kind != 0x48
+                    || !slot.info.has(0x4804)
+                    || [0x3004, 0x3005, 0x3d0b, 0x3d32]
+                        .into_iter()
+                        .any(|field| desc.has(field))
+                {
+                    return Err("unsupported embedded AAF MultipleDescriptor channel layout".into());
+                }
+                let track = slot.info.number(0x4804)?;
+                if !matches!(track, 1 | 2) || !physical.insert(track) {
+                    return Err("ambiguous AAF MultipleDescriptor physical tracks".into());
+                }
+                let pcm = pcm_format(&desc, hz)?;
+                (
+                    MonoSource::Embedded(track),
+                    hound::WavSpec {
+                        channels: pcm.channels,
+                        sample_rate: hz,
+                        bits_per_sample: pcm.bits,
+                        sample_format: hound::SampleFormat::Int,
+                    },
+                )
+            } else {
+                let source = linked(file, &desc, self.media, &mut self.origins)?;
+                if !files.insert(source.clone()) {
+                    return Err("AAF MultipleDescriptor requires distinct mono files".into());
+                }
+                let pcm = (desc.kind == 0x48)
+                    .then(|| pcm_format(&desc, hz))
+                    .transpose()?;
+                let (spec, _) = validate_audio(&desc, hz, &source, source.to_str(), pcm.as_ref())?;
+                (MonoSource::Linked(source), spec)
+            };
+            if spec.channels != 1 || *format.get_or_insert(spec) != spec {
+                return Err("AAF MultipleDescriptor requires matching mono formats".into());
             }
             if wanted == id {
                 selected = Some((desc, source, spec));
@@ -494,11 +608,9 @@ impl Materializer<'_> {
         let src = &mob.info;
         let desc = src.child(file, 0x4701)?;
         let (desc, selected, expected) = if desc.kind == 0x44 {
-            if stream.is_some() {
-                return Err("embedded AAF MultipleDescriptor is unsupported".into());
-            }
-            let (child, path, spec) = self.linked_slot(file, &desc, mob, slot_id, hz)?;
-            (child, Some(path), Some(spec))
+            let (child, source, spec) =
+                self.mono_slot(file, &desc, mob, slot_id, hz, stream.is_some())?;
+            (child, Some(source), Some(spec))
         } else {
             if mob
                 .slots
@@ -528,7 +640,21 @@ impl Materializer<'_> {
         let dest = self.root.join(&path);
         let mut out = File::create_new(&dest)?;
         let mut linked_name = None;
-        if let Some(path) = stream {
+        let mut physical_track = None;
+        if let (Some(path), Some(MonoSource::Embedded(track))) = (stream, &selected) {
+            let input = file.open_stream(path)?;
+            let size = input.len();
+            stereo_channel(
+                input,
+                size,
+                &mut out,
+                &desc,
+                hz,
+                pcm.as_ref().ok_or("missing stereo PCM format")?,
+                *track,
+            )?;
+            physical_track = Some(*track);
+        } else if let Some(path) = stream {
             let mut input = file.open_stream(path)?;
             let size = input.len();
             if let Some(format) = &pcm {
@@ -547,7 +673,10 @@ impl Materializer<'_> {
             }
         } else {
             let source = match selected {
-                Some(path) => path,
+                Some(MonoSource::Linked(path)) => path,
+                Some(MonoSource::Embedded(_)) => {
+                    return Err("missing embedded stereo stream".into());
+                }
                 None => linked(file, &desc, self.media, &mut self.origins)?,
             };
             linked_name = source.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -583,6 +712,7 @@ impl Materializer<'_> {
             mob: src.name(0x4402)?,
             mob_id_le: src.id(0x4401)?,
             slot_id: expected.map(|_| slot_id),
+            physical_track,
         });
         Ok(index)
     }
