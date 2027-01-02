@@ -266,6 +266,69 @@ fn a_session_becomes_a_new_ptx_session() {
     assert_eq!(original.path(), path);
     assert!(fs::read(original.path()).unwrap() == raw);
     assert!(fs::read(restored.path()).unwrap() == written.bytes);
+    // Fresh direct mono strips can share a label. Each must remain
+    // independently addressable after export, save and another reopen.
+    let mut mono = now.clone();
+    mono.tracks = vec![now.tracks[0].clone(), now.tracks[2].clone()];
+    mono.tracks[1].routing.output = None;
+    mono.tracks[1].name = "Voice".into();
+    mono.tracks[1].clips[0].start += 200;
+    let before = mono.clone();
+    let target = dir.path().join("Two Voices");
+    let staged = as_built(|| export(&mono, (&project, &MediaPool::default()), &target)).unwrap();
+    assert!(staged.missing.is_empty(), "{:?}", staged.missing);
+    let file = staged.finish().unwrap();
+    let bytes = fs::read(&file).unwrap();
+    check::indexed(&bytes).unwrap();
+    let rows = ids(&bytes);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|id| *id != [0; 8]));
+    assert_ne!(rows[0], rows[1]);
+    let opened = open(&file, &Choices::default()).unwrap();
+    let base = opened.original.unwrap();
+    let tracks = &opened.session.tracks;
+    assert_eq!(tracks.len(), 2);
+    assert_ne!(tracks[0].origin.unwrap(), tracks[1].origin.unwrap());
+    for i in 0..2 {
+        let row = &tracks[i];
+        let source = &mono.tracks[i];
+        assert_eq!(row.name, "Voice");
+        assert_eq!(row.mute, source.mute);
+        assert_eq!(row.routing, source.routing);
+        assert_eq!(row.props.comments, source.props.comments);
+        assert_eq!(row.clips[0].start, source.clips[0].start);
+        assert_eq!(row.clips[0].fades, source.clips[0].fades);
+        let mut edit = opened.session.clone();
+        edit.tracks[i].clips[0].start += 500;
+        edit.tracks[i].mute = !row.mute;
+        edit.tracks[i].name = "Edited".into();
+        let next = base.rewrite(&edit).unwrap();
+        assert!(next.missing.is_empty(), "{:?}", next.missing);
+        assert_eq!(ids(&next.bytes), rows);
+        let other = file.with_file_name(format!("Edited-{i}.ptx"));
+        fs::write(&other, &next.bytes).unwrap();
+        let saved = open(&other, &Choices::default()).unwrap().session;
+        assert_eq!(saved.tracks.len(), 2);
+        for (after, want) in saved.tracks.iter().zip(&edit.tracks) {
+            assert_eq!(after.origin, want.origin);
+            assert_eq!(after.name, want.name);
+            assert_eq!(after.clips, want.clips);
+            assert_eq!(after.mute, want.mute);
+            assert_eq!(after.routing, want.routing);
+            assert_eq!(after.props.comments, want.props.comments);
+        }
+    }
+    assert!(mono == before);
+    assert!(fs::read(&file).unwrap() == bytes);
+    // The main hardware path in the synthetic blank is called Main.
+    for row in &mut mono.tracks {
+        row.name = "Main".into();
+    }
+    let collision = dir.path().join("Hardware");
+    let made = as_built(|| export(&mono, (&project, &MediaPool::default()), &collision)).unwrap();
+    assert_eq!(made.missing[0].1, ["its name, which is Main 2 there"]);
+    let saved = open(&made.finish().unwrap(), &Choices::default()).unwrap();
+    assert_eq!(saved.session.tracks[1].name, "Main 2");
     // A duplicate does not get to take a later track's explicit name or output.
     let mut duplicate = now.clone();
     for (track, name) in duplicate.tracks.iter_mut().zip(["Lead", "Lead", "Lead 2"]) {
