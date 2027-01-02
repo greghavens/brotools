@@ -88,14 +88,32 @@ impl Session {
         let lane = &self.tracks[at.0];
         lane.thawed()?;
         guide.movable()?;
-        if !valid(guide)
+        let grouped = !guide.props.groups.is_empty();
+        if grouped {
+            if guide.holds_notes() || guide.props.groups.iter().any(|group| group.pass.is_some()) {
+                return Err("choose an audio clip outside a loop".into());
+            }
+            for (t, c) in self.whole_clips(&[at].into())? {
+                let track = &self.tracks[t];
+                track.thawed()?;
+                track.clips[c].movable()?;
+                if !self.is_shown(t) || track.take.is_some_and(|p| p.side != 0) {
+                    return Err(
+                        "show all group members and unlink side tracks before replacing a take"
+                            .into(),
+                    );
+                }
+            }
+        }
+        if guide.props.warp.is_some()
+            || guide.frames == 0
             || !matches!(lane.kind(), Kind::Audio | Kind::Instrument)
             || guide.holds_notes() != (lane.kind() == Kind::Instrument)
             || lane.take.is_some_and(|t| t.lane != 0 || t.side != 0)
             || self.is_aside(at.0)
         {
             return Err(
-                "choose one ungrouped audio or MIDI clip on the main playlist without Elastic Audio".into(),
+                "choose audio or ungrouped MIDI on the main playlist without Elastic Audio".into(),
             );
         }
         let family = self.playlists(at.0);
@@ -103,6 +121,7 @@ impl Session {
         let mut out = vec![];
         let mut collect = |clip: &'a Clip, track: Option<&'a str>, start: Option<u64>| {
             if !valid(clip) || clip.holds_notes()!=guide.holds_notes()
+                || (grouped && clip.frames!=guide.frames)
                 // A move across tempo changes can resize a note window. Only copy
                 // aligned clips so the destination cannot cover neighboring notes.
                 || (guide.holds_notes() && (track.is_none() || clip.start!=guide.start || clip.frames!=guide.frames))
@@ -204,6 +223,30 @@ impl Alternate<'_> {
         next.props.mark = Default::default();
         next.props.lock = Default::default();
         next.props.ungrouped.clear();
+        if !self.guide.props.groups.is_empty() {
+            if next.frames != self.guide.frames {
+                return Err("choose an equal-length group member replacement".into());
+            }
+            next.props.groups.clone_from(&self.guide.props.groups);
+            next.props.ungrouped.clone_from(&self.guide.props.ungrouped);
+            // Group starts (including the origin of a cut) use the clock
+            // of each member's recording. Keep the timeline identity intact.
+            let by = i128::from(next.offset) - i128::from(self.guide.offset);
+            let rebase = |n: i64| {
+                i64::try_from(i128::from(n) + by).map_err(|_| "clip group exceeds the timeline")
+            };
+            for group in next
+                .props
+                .groups
+                .iter_mut()
+                .chain(&mut next.props.ungrouped)
+            {
+                group.start = rebase(group.start)?;
+                if let Some(origin) = &mut group.cut_from {
+                    origin.start = rebase(origin.start)?;
+                }
+            }
+        }
         next.props.moved = 0;
         Ok(next)
     }
