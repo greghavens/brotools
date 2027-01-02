@@ -235,6 +235,10 @@ fn track_bounce_prints_the_final_down_mixer_as_stereo() -> Result<()> {
         w.studio.choose(set([2]));
         let before = doc(&w).clone();
         w.frame(key(BOUNCE.1, BOUNCE.0));
+        assert!(w.studio.freezer.open == Some(Dialog::Bounce));
+        assert_eq!(w.studio.freezer.bounce.tracks, set([2]));
+        // The first modal frame sizes the dialog before egui paints it.
+        w.frame(vec![]);
         let shown = w.shapes(vec![]);
         assert!(shown.iter().any(|s|matches!(s,egui::Shape::Text(t) if t.galley.text().contains("final active Down Mixer"))));
         w.frame(key(Button::Enter, Modifiers::NONE));
