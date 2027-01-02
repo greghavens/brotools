@@ -98,7 +98,7 @@ def note_clip(name, midi):
     return clip
 
 
-def export(src, dest, vst3=False):
+def export(src, dest, vst3=False, mono_pan=False):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
         result = dict(pairs)
@@ -119,11 +119,18 @@ def export(src, dest, vst3=False):
     extra = {"midi", "gain_points", "mute_points"}
     if vst3:
         extra.add("inserts")
+    if mono_pan:
+        extra.update({"pan", "pan_points"})
     for track in doc["tracks"]:
         require(isinstance(track, dict) and track.keys() - extra == {"name", "gain", "balance", "mute", "clips"}
                 and all(type(track[k]) in (int, float) for k in ("gain", "balance"))
                 and 0 <= track["gain"] <= 4 and -1 <= track["balance"] <= 1 and type(track["mute"]) is bool,
                 "expected balance from -1 to 1 and gain from zero to four")
+        if "pan" in track or "pan_points" in track:
+            pan = track["pan"]
+            require("midi" not in track and "inserts" not in track and track["balance"] == 0
+                    and isinstance(pan, dict) and pan.keys() == {"left", "center"}
+                    and pan["center"] == -3, "expected a plain mono pan with a -3 dB center")
         if "midi" in track:
             require("inserts" not in track and track["clips"] == [] and isinstance(track["name"], str),
                     "expected a named instrument without audio")
@@ -190,24 +197,44 @@ def write_devices(channel, inserts, ref, archive, remaining):
         ET.SubElement(device, "State", path=path, external="false")
 
 
+def normalized(position):
+    require(type(position) in (float, int) and -1 <= position <= 1, "invalid pan")
+    position = Decimal(str(position))
+    value = (position + 1) / 2
+    require(2 * value - 1 == position and Decimal(str(float(value))) == value,
+            "cannot preserve normalized pan")
+    return str(value)
+
+
+def signed(value):
+    raw = float(value)
+    require(0 <= raw <= 1, "invalid normalized pan")
+    value = Decimal(str(raw))
+    position = float(2 * value - 1)
+    require((Decimal(str(position)) + 1) / 2 == value, "cannot preserve pan")
+    return position
+
+
 def write_controls(track, lane, source, rate, ref, archive, remaining):
     channel = ET.Element("Channel")
     if "inserts" in source:
         write_devices(channel, source["inserts"], ref, archive, remaining)
-    for key, tag, default in [("mute", "Mute", False), ("balance", "Pan", 0), ("gain", "Volume", 1)]:
+    if "pan" in source:
+        channel.set("audioChannels", "1")
+    placement = ("pan", "Pan", None) if "pan" in source else ("balance", "Pan", 0)
+    for key, tag, default in [("mute", "Mute", False), placement, ("gain", "Volume", 1)]:
         curve = source.get(key + "_points", [])
         require(isinstance(curve, list), "invalid automation curve")
         if source[key] == default and not curve:
             continue
         target = key + ref
-        if key == "balance":
-            position = Decimal(str(source[key]))
-            pan = (position + 1) / 2
-            require(2 * pan - 1 == position, "cannot preserve normalized balance")
-            ET.SubElement(channel, tag, id=target, value=str(pan), unit="normalized", min="0", max="1")
-            continue
-        unit = dict(unit="linear") if key == "gain" else {}
-        ET.SubElement(channel, tag, id=target, value=str(source[key]).lower(), **unit)
+        if tag == "Pan":
+            unit = dict(unit="normalized")
+            value = source[key]["left"] if key == "pan" else source[key]
+            ET.SubElement(channel, tag, id=target, value=normalized(value), min="0", max="1", **unit)
+        else:
+            unit = dict(unit="linear") if key == "gain" else {}
+            ET.SubElement(channel, tag, id=target, value=str(source[key]).lower(), **unit)
         if not curve:
             continue
         points = ET.SubElement(lane, "Points", timeUnit="seconds", **unit)
@@ -223,6 +250,11 @@ def write_controls(track, lane, source, rate, ref, archive, remaining):
                 require(point.keys() == {"mute", "frame"} and type(point["mute"]) is bool,
                         "invalid mute point")
                 ET.SubElement(points, "BoolPoint", time=time, value=str(point["mute"]).lower())
+            elif key == "pan":
+                require(not point.keys() - {"left", "frame", "step"}
+                        and type(point.get("step", False)) is bool, "invalid mono pan point")
+                ET.SubElement(points, "RealPoint", time=time, value=normalized(point["left"]),
+                              interpolation="hold" if point.get("step") else "linear")
             else:
                 require(not point.keys() - {"gain", "frame", "step"}
                         and type(point.get("gain")) in (float, int) and 0 <= point["gain"] <= 4
@@ -295,14 +327,19 @@ def read_devices(devices, archive, entries, remaining):
     return inserts
 
 
-def read_controls(track, lane, rate, devices=None):
+def read_controls(track, lane, rate, devices=None, mono_pan=False):
     channel, = track
-    node(channel, "Channel")
+    fields = node(channel, "Channel", "audioChannels" if mono_pan else "")
+    mono = "audioChannels" in fields
+    if mono:
+        require(fields["audioChannels"] == "1" and track.get("contentType") == "audio"
+                and all(c[0].get("channels") == "1" for c in lane[0]),
+                "expected mono recordings on a mono track")
     controls = {}
     targets = {}
     for item in channel:
         if item.tag == "Devices":
-            require(devices is not None and not controls and track.get("contentType") == "audio",
+            require(not mono and devices is not None and not controls and track.get("contentType") == "audio",
                     "use --vst3 only for trusted audio tracks with VST3 effects")
             controls["inserts"] = read_devices(item, *devices)
             continue
@@ -312,13 +349,11 @@ def read_controls(track, lane, rate, devices=None):
             key, value = "mute", boolean(v["value"])
         elif item.tag == "Pan":
             v = node(item, "Pan", "value unit min max id")
-            raw = float(v["value"])
-            require(0 <= raw <= 1, "invalid normalized pan")
-            pan = Decimal(str(raw))
-            key, value = "balance", float(2 * pan - 1)
             require(v["unit"] == "normalized" and float(v.get("min", 0)) == 0
-                    and float(v.get("max", 1)) == 1
-                    and (Decimal(str(value)) + 1) / 2 == pan, "expected normalized stereo balance")
+                    and float(v.get("max", 1)) == 1, "expected normalized pan")
+            key, value = "balance", signed(v["value"])
+            if mono:
+                key, value = "pan", dict(left=value, center=-3)
         else:
             v = node(item, "Volume", "unit value id")
             key, value = "gain", float(v["value"])
@@ -327,7 +362,7 @@ def read_controls(track, lane, rate, devices=None):
         controls[key] = value
         if key != "balance":
             targets[v["id"]] = key
-    require(controls, "empty channel")
+    require(controls and (not mono or "pan" in controls), "expected explicit channel controls")
     for points in lane[1:]:
         require(len(points) >= 2, "empty curve")
         target = points[0]
@@ -335,7 +370,7 @@ def read_controls(track, lane, rate, devices=None):
         require(not len(target) and ref in targets, "unexpected or repeated automation target")
         key = targets.pop(ref)
         attrs = node(points, "Points", "timeUnit unit id")
-        unit = "linear" if key == "gain" else None
+        unit = {"gain": "linear", "pan": "normalized"}.get(key)
         require(attrs.get("unit") == unit and attrs.get("timeUnit", "seconds") == "seconds",
                 "unsupported automation units")
         curve = []
@@ -347,8 +382,12 @@ def read_controls(track, lane, rate, devices=None):
                 p = node(point, "RealPoint", "time value interpolation")
                 value = float(p["value"])
                 method = p.get("interpolation", "hold")
-                require(0 <= value <= 4 and method in ("hold", "linear"), "invalid gain point")
-                data = dict(gain=value, step=method == "hold")
+                require(method in ("hold", "linear"), "invalid interpolation")
+                if key == "pan":
+                    data = dict(left=signed(p["value"]), step=method == "hold")
+                else:
+                    require(0 <= value <= 4, "invalid gain point")
+                    data = dict(gain=value, step=method == "hold")
             frame = sample(p["time"], rate)
             require(not len(point) and (frame > curve[-1]["frame"] if curve else frame == 0),
                     "expected ascending point times starting at zero")
@@ -413,6 +452,8 @@ def write_project(dest, timeline, expected=None, sources=None):
                     if event is not None:
                         start, offset, length = event["start"], event["offset"], event["frames"]
                         require(event.get("sha256", digest_hex) == digest_hex, "recording changed")
+                        if sources and "pan" in sources[i - 1]:
+                            require(channels == 1, "mono pan requires mono recordings")
                         require(start >= previous and offset + length <= frames
                                 and start + length <= 1 << 53, "overlap or invalid extent")
                         previous = start + length
@@ -538,7 +579,7 @@ def note_track(name, clips, join=False):
                 midi=dict(format=1, ppq=960, events=events))
 
 
-def unpack(src, dest, timeline=False, join_notes=False, vst3=False):
+def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False):
     """Only create a new directory. Never extract archive paths directly."""
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
@@ -576,7 +617,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False):
                 require(t["id"] not in refs and node(lane, "Lanes", "track id")["track"] == t["id"],
                         "track reference mismatch")
                 refs.add(t["id"])
-                require(len(lane) == 1 or (len(track) and len(lane) in (2, 3)), "unexpected track lanes")
+                require(len(lane) == 1 or (len(track) and len(lane) in (2, 3, 4)), "unexpected track lanes")
                 clips = lane[0]
                 node(clips, "Clips", "id")
                 if timeline and t["contentType"] == "notes":
@@ -624,7 +665,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False):
                 devices = (archive, entries, [3 << 20]) if vst3 else None
                 for item, track, lane in zip(tracks, structure, lanes):
                     if len(track):
-                        item.update(read_controls(track, lane, doc["sample_rate"], devices))
+                        item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan))
                 project.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
                 files = [asset[0] for asset in assets.values()] + [project]
             require(not entries, "unexpected media or data")
@@ -656,15 +697,19 @@ if __name__ == "__main__":
     edits.add_argument("--vst3", action="store_true", help="include plain VST3 effect presets")
     edits.add_argument("session", type=Path)
     edits.add_argument("project", type=Path)
+    for command in (timeline, edits):
+        command.add_argument("--mono-pan", action="store_true",
+                             help="transfer mono pan with -3 dB at center")
     args = parser.parse_args()
     try:
         if args.action == "pack":
             pack(args.project, args.wavs)
         elif args.action == "export":
-            export(args.session, args.project, args.vst3)
+            export(args.session, args.project, args.vst3, args.mono_pan)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
-                               getattr(args, "join_notes", False), getattr(args, "vst3", False)):
+                               getattr(args, "join_notes", False), getattr(args, "vst3", False),
+                               getattr(args, "mono_pan", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
