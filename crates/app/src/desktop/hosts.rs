@@ -145,6 +145,13 @@ pub(super) struct Hosts {
     now: Vec<String>,
     /// What playback was prepared again for, successfully or not.
     tried: Option<brotools_engine::SourceStamp>,
+    instrument: Option<OpeningInstrument>,
+}
+struct OpeningInstrument {
+    player: std::sync::Weak<crate::Control>,
+    track: usize,
+    instance: u64,
+    since: Instant,
 }
 impl Drop for Hosts {
     fn drop(&mut self) {
@@ -747,8 +754,83 @@ impl Studio {
         }
         self.follow_sources(ctx, told.anew);
     }
+    /// An absent instrument would suppress the built-in voice. Keep that
+    /// voice until we can hand off once, with the score at the current frame.
+    pub(super) fn defer_instrument(&mut self, doc: &Session) -> bool {
+        let (Some(track), Some(play)) = (self.rack.opening_instrument, self.playback.as_ref())
+        else {
+            return false;
+        };
+        let Some(kept) = doc
+            .tracks
+            .get(track)
+            .and_then(|t| t.inserts.first())
+            .and_then(|s| s.foreign.as_ref())
+        else {
+            return false;
+        };
+        self.hosts.instrument = Some(OpeningInstrument {
+            player: Arc::downgrade(&play.ctrl),
+            track,
+            instance: kept.instance,
+            since: Instant::now(),
+        });
+        true
+    }
+
+    fn follow_instrument(&mut self, ctx: &egui::Context) -> bool {
+        use brotools_engine::plugins::Host;
+        let Some(wait) = self.hosts.instrument.take() else {
+            return false;
+        };
+        // Stop, undo and a replacement transport cancel this request.
+        let current = self
+            .playback
+            .as_ref()
+            .is_some_and(|p| wait.player.ptr_eq(&Arc::downgrade(&p.ctrl)));
+        if !current || self.tape.live.is_some() || self.recording.is_some() {
+            return false;
+        }
+        let same = self.doc.as_ref().is_some_and(|doc| {
+            self.timeline_instrument(doc, wait.track)
+                && doc.tracks[wait.track]
+                    .inserts
+                    .first()
+                    .and_then(|i| i.foreign.as_ref())
+                    .is_some_and(|f| f.instance == wait.instance && f.instrument)
+        });
+        let plugs = self.hosts.plugs();
+        let why = if !same {
+            "the instrument or transport changed while opening"
+        } else if wait.since.elapsed() >= Duration::from_secs(3) {
+            "the instrument took too long to open"
+        } else if plugs
+            .is_some_and(|p| p.is_asked_for(wait.instance) && p.is_opening(wait.instance))
+        {
+            self.hosts.instrument = Some(wait);
+            ctx.request_repaint_after(Duration::from_millis(30));
+            return true;
+        } else if !plugs
+            .and_then(|p| p.hosting(wait.instance))
+            .is_some_and(|h| h.accepts_notes())
+        {
+            "the instrument did not open with MIDI input"
+        } else if self.prepare_again() {
+            return true;
+        } else {
+            "the instrument could not join playback"
+        };
+        self.leave_off("Stopped");
+        self.playback_warning =
+            format!("Playback stopped because {why}. Check the insert before playing again.");
+        true
+    }
+
     /// Makes anew what plays with plug-ins or equipment that is another by now.
     fn follow_sources(&mut self, ctx: &egui::Context, anew: bool) {
+        if self.follow_instrument(ctx) {
+            return;
+        }
         let takes = self.tape.live.is_some() || self.recording.is_some();
         let waits = self.rendering() || self.collection.is_some() || self.suites.busy();
         let Some(doc) = &self.doc else { return };
