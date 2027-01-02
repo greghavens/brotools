@@ -141,16 +141,63 @@ fn editable(lane: Option<Lane>, clip: &Clip) -> bool {
             .is_some_and(|w| w.live.is_none() && lane.is_none_or(|l| l.algorithm == w.how))
 }
 
+// whole_clips intentionally walks current playlists only. A group moved
+// aside gets an independent ID in part_playlists. Only follow an ID used
+// exclusively by single-level members on one inactive lane. Reject copies
+// on other lanes and references retained for regroups or healed cuts.
+#[derive(Default)]
+struct InactiveGroups(BTreeMap<u32, Option<Clips>>);
+
+impl InactiveGroups {
+    fn collect(doc: &Session) -> Self {
+        let mut index = Self::default();
+        let tracks = doc
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(t, track)| (doc.is_aside(t).then_some(t), &track.clips));
+        for (lane, clips) in tracks.chain([(None, &doc.loose)]) {
+            for (i, clip) in clips.iter().enumerate() {
+                let props = &clip.props;
+                for g in props.groups.iter().chain(&props.ungrouped) {
+                    if let Some(origin) = g.cut_from {
+                        index.0.insert(origin.id, None);
+                    }
+                    let entry = index.0.entry(g.id).or_insert_with(|| Some(Clips::new()));
+                    if let Some(t) = lane
+                        && props.groups.len() == 1
+                        && props.ungrouped.is_empty()
+                        && let Some(members) = entry
+                        && members.first().is_none_or(|at| at.0 == t)
+                    {
+                        members.insert((t, i));
+                    } else {
+                        *entry = None;
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    fn members(&self, doc: &Session, at: (usize, usize)) -> Option<Clips> {
+        let lane = Lane::resolve(doc, at.0)?;
+        if !doc.is_shown(lane.owner) {
+            return None;
+        }
+        if lane.owner == at.0 {
+            return doc.whole_clips(&[at].into()).ok();
+        }
+        let id = doc.tracks[at.0].clips.get(at.1)?.props.groups.first()?.id;
+        self.0.get(&id)?.clone()
+    }
+}
+
 // Only contiguous trims of one render, grouped after the split. Check
 // the entire outer group, including members outside the selected track.
 fn compatible_group(doc: &Session, lane: Lane, members: &Clips) -> bool {
     let t = lane.track;
-    if members.len() < 2
-        || lane.owner != t
-        || lane.partner.is_some()
-        || !doc.is_shown(t)
-        || members.iter().any(|&(row, _)| row != t)
-    {
+    if members.len() < 2 || lane.partner.is_some() || members.iter().any(|&(row, _)| row != t) {
         return false;
     }
     let mut clips = members
@@ -315,17 +362,20 @@ impl Rendered {
             .then_some((Some(lane), &track.clips))
         });
         let mut by_media = BTreeMap::<PathBuf, Vec<usize>>::new();
+        let inactive = InactiveGroups::collect(&doc);
         let mut checked = Clips::new();
         let mut allowed = Clips::new();
         for (lane, clips) in lanes.chain([(None, &doc.loose)]) {
             for (i, c) in clips.iter().enumerate() {
                 if !c.props.groups.is_empty() {
-                    let Some(l) = lane.filter(|l| l.owner == l.track && l.partner.is_none()) else {
+                    let Some(l) = lane.filter(|l| l.partner.is_none()) else {
                         continue;
                     };
                     let at = (l.track, i);
                     if !checked.contains(&at) {
-                        let members = doc.whole_clips(&[at].into())?;
+                        let Some(members) = inactive.members(&doc, at) else {
+                            continue;
+                        };
                         checked.extend(&members);
                         if compatible_group(&doc, l, &members) {
                             allowed.extend(&members);
@@ -489,13 +539,14 @@ impl Rendered {
         if self.changes.is_empty() {
             return Ok(false);
         }
+        let inactive = (!self.groups.is_empty()).then(|| InactiveGroups::collect(doc));
         if inside != &self.inside
             || self.files.iter().any(|f| !f.ours(f))
             || self.changes.iter().any(|c| !c.current(doc))
-            || self.groups.iter().any(|g| {
-                g.first().is_none_or(|&at| {
-                    !doc.is_shown(at.0) || !doc.whole_clips(&[at].into()).is_ok_and(|now| &now == g)
-                })
+            || inactive.is_some_and(|index| {
+                self.groups
+                    .iter()
+                    .any(|g| g.first().and_then(|&at| index.members(doc, at)).as_ref() != Some(g))
             })
         {
             return Err("The take or a rendered clip changed. Kept the original renders.".into());
