@@ -16,6 +16,10 @@ const PANEL: [&str; 14] = [
 
 /// A track by its mark, whatever its place is by now, or one of its sends by the same.
 type Source = (u64, Option<u64>);
+const OFFSETS: [[Axis; 3]; 2] = [
+    [Axis::LeftX, Axis::LeftY, Axis::LeftZ],
+    [Axis::RightX, Axis::RightY, Axis::RightZ],
+];
 struct Delivery {
     output: usize,
     /// None keeps separate objects in ADM.
@@ -244,6 +248,7 @@ fn open_the_requested_surround_track_and_send() -> Result<()> {
 pub(super) struct Window {
     view: View,
     channel: Option<usize>,
+    linked: std::collections::BTreeSet<Source>,
     grip: Option<Grip>,
     motion: Option<(Source, Motion, f32)>,
     spin: spin::Spin,
@@ -305,6 +310,34 @@ impl Window {
     /// Another session has other tracks, also where they have the same marks.
     pub fn forget(&mut self) {
         (self.source, self.draft, self.motion) = (None, None, None);
+        self.linked.clear();
+    }
+    /// Only a move changes the other channel. Turning the link on or off
+    /// leaves both positions and their automation intact.
+    fn pair_offsets(
+        &self,
+        source: Source,
+        from: &Surround,
+        to: &mut Surround,
+        rides: &mut Vec<Axis>,
+    ) {
+        let Some(channel) = self.channel.filter(|_| self.linked.contains(&source)) else {
+            return;
+        };
+        let other = 1 - channel;
+        for (n, axis) in OFFSETS[channel].into_iter().enumerate() {
+            if !rides.contains(&axis) {
+                continue;
+            }
+            let value = to.offsets[channel][n];
+            let follow = if n == 0 { -value } else { value };
+            // A stationary drag can hold a matched pair in Touch mode.
+            // It must not move an unmatched partner just from a press.
+            if value != from.offsets[channel][n] || to.offsets[other][n] == follow {
+                to.offsets[other][n] = follow;
+                rides.push(OFFSETS[other][n]);
+            }
+        }
     }
     pub fn listen(&mut self, mixer: Option<&brotools_engine::Mixer>) {
         for (output, strips) in &self.strips {
@@ -431,8 +464,17 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         for (side, slot) in sides(doc, source)? {
             let slot = slot.map(u8::try_from).transpose()?;
+            let linked = self.surround.linked.contains(&source);
+            // In Read, a channel following a line cannot be moved by hand.
+            // Keep its partner in place as well, until both can move.
+            let blocked = linked
+                && rides.iter().any(|&(axis, _)| {
+                    axis.channel_offset() && !self.is_loose(side, riding::What::Room(slot, axis))
+                });
             for &(axis, spot) in rides {
-                self.turn_control(side, riding::What::Room(slot, axis), spot)?;
+                if !blocked || !axis.channel_offset() {
+                    self.turn_control(side, riding::What::Room(slot, axis), spot)?;
+                }
             }
         }
         self.mix();
@@ -722,13 +764,26 @@ impl Window {
                 ui.selectable_value(&mut self.channel, None, "Anchor");
                 ui.selectable_value(&mut self.channel, Some(0), "L");
                 ui.selectable_value(&mut self.channel, Some(1), "R");
+                if self.channel.is_some() {
+                    let mut link = self.linked.contains(&own_id);
+                    if ui
+                        .checkbox(&mut link, "Link L/R")
+                        .on_hover_text("Mirror X and move Y and Z together on this panner.")
+                        .changed()
+                    {
+                        if link {
+                            self.linked.insert(own_id);
+                        } else {
+                            self.linked.remove(&own_id);
+                        }
+                    }
+                }
             } else {
                 self.channel = None;
             }
         });
         let axes = match self.channel {
-            Some(0) => [Axis::LeftX, Axis::LeftY, Axis::LeftZ],
-            Some(_) => [Axis::RightX, Axis::RightY, Axis::RightZ],
+            Some(n) => OFFSETS[n],
             None => [Axis::Front, Axis::Depth, Axis::Height],
         };
         let mut moving = None;
@@ -887,6 +942,7 @@ impl Window {
         if let Some((motion, delta)) = moving {
             rides.extend(motion.apply(delta, &mut to));
         }
+        self.pair_offsets(own_id, &live, &mut to, &mut rides);
         let rides = rides.into_iter().map(|a| (a, to.spot(a)));
         if plays || off || !own.is_ridden() {
             self.rides = rides.collect();
@@ -922,7 +978,8 @@ impl Window {
                 "Keeps this place at the cursor. From the first point on, moves while it stands still count at the cursor",
             );
             if point.clicked() {
-                for axis in axes {
+                let other = self.channel.filter(|_| self.linked.contains(&own_id)).map(|n| OFFSETS[1-n]);
+                for axis in axes.into_iter().chain(other.into_iter().flatten()) {
                     if !own.suspended.contains(&axis) { own.keep(axis, cursor, to.spot(axis)); }
                 }
                 settled = true;
