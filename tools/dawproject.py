@@ -655,6 +655,7 @@ def write_devices(channel, inserts, ref, archive, remaining, notes, formats, lan
                         "Bro Trim needs --bro-trim and an audio effect slot")
             targets = {}
             if "moves" in insert:
+                require(plugin != "warmth", "Bro Warmth supports only static settings")
                 moves = insert["moves"]
                 require(isinstance(moves, dict) and moves, "expected insert automation lanes")
                 for name, curve in moves.items():
@@ -846,6 +847,7 @@ def read_devices(devices, archive, entries, remaining, instances, formats, notes
             inserts.append(read_stereo_device(device, track_id, len(inserts) + 1, formats, device_targets))
             continue
         if device.tag == "BuiltinDevice":
+            require(device.get("deviceID") == "trim", "unrecognized built-in device")
             require(("trim", False) in formats and not (notes and not inserts),
                     "Bro Trim needs --bro-trim and an audio effect slot")
             inserts.append(read_trim(device, track_id, len(inserts) + 1, formats, device_targets))
