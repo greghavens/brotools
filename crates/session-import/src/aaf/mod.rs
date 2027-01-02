@@ -274,9 +274,9 @@ impl Catalog {
                 )
                 .into());
             }
-            // Expand a pair only on a composition event. Resolve each half
-            // directly through master or file slots, with the incoming trim,
-            // never through another group or another nested composition.
+            // Expand a pair once. Carry the current composition's permission
+            // to follow a lower level, its trim and its visited slots into
+            // both branches. Each side must still resolve to one full edit.
             if allow_pair && let Some(mut sides) = reference.mono_group()? {
                 if sides.len() != 2 || matches!(channels, Channels::Side(_)) {
                     return Err("unsupported nested AAF mono group selection".into());
@@ -291,7 +291,7 @@ impl Catalog {
                         frames,
                         offset,
                         channels: Channels::Whole,
-                        nested: false,
+                        nested: allow_nested,
                         allow_pair: false,
                         visited: visited.clone(),
                         depth,
