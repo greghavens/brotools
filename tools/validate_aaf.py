@@ -329,6 +329,48 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
     return media, source
 
 
+def shared_fixture(root, width, issue=None):
+    # File slot 1 is the RIGHT stream. The edit requests it first.
+    media, source = fixture(root, False, 1, 2, "descriptor_embedded")
+    media.unlink()
+    (root / "Right.wav").unlink()
+    bits = width * 8
+    left = [-(i << (bits - 5)) for i in range(1, 8)]
+    samples = b"".join(n.to_bytes(width, "little", signed=True)
+                       for value in left for n in (value, -value))
+    guid = bytes.fromhex("0100000000001000800000aa00389b71")
+    if issue == "codec":
+        guid = b"\x03" + guid[1:]
+    fmt = struct.pack("<HHIIHHHHI", 0xfffe, 2, 48000, 96000 * width, width * 2,
+                      bits, 22, bits, 0 if issue == "mask" else 3) + guid
+    payload = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
+    payload += b"data" + struct.pack("<I", len(samples)) + samples
+    stream = b"RIFF" + struct.pack("<I", len(payload)) + payload
+    with aaf2.open(str(source), "rw") as f:
+        mob = next(iter(f.content.sourcemobs()))
+        mob.slots[0]["PhysicalTrackNumber"].value = 2
+        if issue != "missing":
+            mob.slots[1]["PhysicalTrackNumber"].value = 2 if issue == "duplicate" else 1
+        children = []
+        for number in ((17, 1) if width == 3 else (1, 17)):
+            desc = f.create.PCMDescriptor()
+            desc.length = 7
+            block = 3 if issue == "depth" and number == 17 else width
+            for name, value in dict(SampleRate=48000, AudioSamplingRate=48000,
+                                    Channels=1, QuantizationBits=block * 8, BlockAlign=block,
+                                    AverageBPS=48000 * block, LinkedSlotID=number).items():
+                desc[name].value = value
+            if issue == "locator":
+                loc = f.create.NetworkLocator()
+                loc["URLString"].value = "file:///Audio/Unknown.wav"
+                desc["Locator"].append(loc)
+            children.append(desc)
+        mob.descriptor["FileDescriptors"].value = children
+        data = next(iter(f.content.essencedata)).open("w")
+        data.write(samples if issue == "raw" else stream[:-1] if issue == "short" else stream)
+    return source
+
+
 def wide_fixture(root, linked, width, issue=None):
     source = root / "Group.aaf"
     with aaf2.open(str(source), "w") as f:
@@ -481,6 +523,44 @@ class RoundTrip(unittest.TestCase):
                 before = {p.name: p.read_bytes() for p in root.iterdir()}
                 self.assertNotEqual(convert(split, source, root / "new").returncode, 0)
                 self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
+
+    def test_shared_stereo(self):
+        for width in (2, 3, 4):
+            with self.subTest(width=width), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = shared_fixture(root, width)
+                original = source.read_bytes()
+                dest = root / "new"
+                result = convert(source, dest)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual((dest / "Source.aaf").read_bytes(), original)
+                report = json.loads((dest / "Import.json").read_bytes())
+                self.assertEqual([(a["slot_id"], a["physical_track"]) for a in report["assets"]],
+                                 [(1, 2), (17, 1)])
+                for asset, sign in zip(report["assets"], (1, -1)):
+                    with wave.open(str(dest / asset["path"]), "rb") as reader:
+                        self.assertEqual((reader.getnchannels(), reader.getsampwidth()), (1, width))
+                        self.assertEqual(reader.readframes(8), b"".join(
+                            (sign * (i << (width * 8 - 5))).to_bytes(width, "little", signed=True)
+                            for i in range(1, 8)))
+                out = root / "render.wav"
+                result = run("render", dest / "Session.brotools", out)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data = out.read_bytes()
+                samples = list(struct.iter_unpack("<ff", data[data.index(b"data") + 8:]))
+                pairs = [(2, 2), (3, 3), (4, 4), (8, 2), (4, -4), (5, -5), (2, 2), (0, 0), (0, 0)]
+                self.assertEqual(samples, [(l / 16, r / 16) for l, r in pairs])
+        for issue in ("codec", "mask", "raw", "short", "depth", "locator", "missing", "duplicate"):
+            with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = shared_fixture(root, 2, issue)
+                before = source.read_bytes()
+                result = convert(source, root / "new")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("MultipleDescriptor", result.stderr)
+                self.assertEqual(source.read_bytes(), before)
+                self.assertEqual(list(root.iterdir()), [source])
 
     def test_terminal_mappings(self):
         for linked in (False, True):
