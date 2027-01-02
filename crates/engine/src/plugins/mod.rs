@@ -619,6 +619,54 @@ fn moving_trim_respects_live_changes_on_either_player() {
     }
 }
 
+#[test]
+fn moving_trim_respects_switch_overrides_and_stale_points() {
+    let points = vec![crate::GainPoint {
+        frame: 0,
+        gain: 1.,
+        step: true,
+    }];
+    let mut trim = Insert::new("trim");
+    for id in ["invert", "mute"] {
+        trim.moves.insert(id.into(), points.clone().into());
+    }
+    let build = |i: &Insert| Rack::build(std::slice::from_ref(i), 48000, &mut 0, 1536).0;
+    let mut old = build(&trim);
+    old.slots[0].clock = 17;
+    old.slots[0].current.copy_from_slice(&[0., 0., 1., 1.]);
+    old.slots[0].want.copy_from_slice(&[0., 0., 1., 1.]);
+    let mut next = build(&trim);
+    assert!(
+        next.slots[0]
+            .live
+            .same_trim_automation(&old.slots[0].live, 0, 1536)
+    );
+    next.slots[0].current[0] = -7.;
+    next.slots[0].want[0] = -9.;
+    next.resume_trim(&old, 0);
+    assert_eq!(next.slots[0].clock, 17);
+    assert_eq!(&next.slots[0].current[..], &[-7., 0., 1., 1.]);
+    assert_eq!(&next.slots[0].want[..], &[-9., 0., 1., 1.]);
+    for lane in ["invert", "mute"] {
+        let mut changed = trim.clone();
+        Arc::make_mut(changed.moves.get_mut(lane).unwrap())[0].gain = 0.;
+        assert!(
+            !build(&changed).slots[0]
+                .live
+                .same_trim_automation(&old.slots[0].live, 0, 1536)
+        );
+        changed.moves.remove(lane);
+        for outgoing in [false, true] {
+            let old = build(&trim);
+            let mut next = build(&trim);
+            let source = if outgoing { &old } else { &next };
+            source.slots[0].live.update(&changed);
+            next.slots[0].clock = 11;
+            next.resume_trim(&old, 0);
+            assert_eq!(next.slots[0].clock, 11);
+        }
+    }
+}
 /// Lock-free controls shared with the interface.
 pub struct Live {
     spec: &'static Spec,
