@@ -480,8 +480,20 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let opened = super::assemble(&doc, audio, true, super::Place::Keep(&project)).unwrap();
     let mut now = opened.session;
     now.bind_media(&project).unwrap();
+    let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
     let mut moved = 0;
     for home in &opened.homes {
+        // Basic folders have no audio fader. The reader preserves their
+        // membership but cannot map a mixer feed or mute to them.
+        if strips[home.strip].kind == super::mixer::Kind::Folder {
+            let t = now
+                .tracks
+                .iter()
+                .find(|t| t.origin == Some(home.origin))
+                .unwrap();
+            assert!(t.props.folder.is_some() && !t.routing.auxiliary);
+            continue;
+        }
         let mut tracks = now.tracks.iter_mut();
         let t = tracks.find(|t| t.origin == Some(home.origin)).unwrap();
         if t.gain_points.is_empty() {
@@ -495,7 +507,6 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     println!("{moved} strips saved, {} differences", lost.len());
     lost.iter().take(12).for_each(|l| println!("  {l}"));
     // An inactive strip is silent whatever its mute says. All else has to go in.
-    let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
     for line in &lost {
         let name = line.strip_suffix(": mute");
         let off = |name: &str| strips.iter().any(|s| s.name == name && !s.active);
