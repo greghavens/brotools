@@ -798,8 +798,9 @@ pub(super) const GROUPS: &str = "Groups";
 /// What a track has beside its sound, and whether two tracks agree in it. Every
 /// part has a name of its own, so that the user reads exactly what gets lost.
 /// The mark only lives while the program runs.
-fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 19] {
+fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 20] {
     let TrackProps {
+        saturation,
         folder,
         within,
         vca,
@@ -843,6 +844,10 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 19] {
         mark: _,
     } = a;
     [
+        (
+            "Mixer Saturation placement and bypass",
+            *saturation == b.saturation,
+        ),
         ("folder", *folder == b.folder),
         ("place in a folder", *within == b.within),
         ("VCA", *vca == b.vca),
