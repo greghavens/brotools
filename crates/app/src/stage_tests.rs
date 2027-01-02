@@ -1479,7 +1479,9 @@ fn time_handoffs() -> Result<()> {
             let mut prior = desk.out.play(old, None)?;
             desk.steps(10);
             let next = desk.out.following(new, &mut prior, true)?;
-            for n in 0..24 {
+            // A seek may wait for a 240-frame transition before 288 frames of warmup
+            // and another 240-frame fade. Keep whole spare blocks at either end.
+            for n in 0..(1024usize.div_ceil(block) + 4) {
                 if n == 1 {
                     next.ctrl.seek(512);
                 }
