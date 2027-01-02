@@ -645,6 +645,7 @@ impl Studio {
         let open = self.doc.is_some();
         let any = self.selection.is_some() || self.ranged();
         let mut p = Picked(None);
+        p.item(ui, any, board::COPY_MIDI, "", Do::Ask(Self::ask_copy_midi));
         p.item(ui, any, "Mute/Unmute", "Ctrl+M", Action::ToggleClipMute);
         p.item(ui, any, "Edit Lock/Unlock", "Ctrl+L", Command::EditLock);
         p.item(ui, any, "Time Lock/Unlock", "", Command::TimeLock);
