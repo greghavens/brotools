@@ -186,6 +186,31 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
         }
     }
     std::fs::write(neighbor.join("Data/second.bin"), b"second")?;
+    // A third entry uses a forwarding index. Both hops are relative
+    // to the document that contains the link, including the media path.
+    let manifest = neighbor.join("manifest.ttl");
+    let bank_text = std::fs::read_to_string(&manifest)?;
+    let first = bank_text.split_once("\n<urn:test:second>").unwrap().0;
+    let link = first.replace("urn:test:neighbor", "urn:test:deep");
+    std::fs::write(
+        &manifest,
+        format!(
+            "{bank_text}\n{}",
+            link.replace("neighbor.ttl", "Banks/contents.ttl")
+        ),
+    )?;
+    let deep = neighbor.join("Banks/Tones");
+    std::fs::create_dir_all(deep.join("Data"))?;
+    std::fs::write(
+        neighbor.join("Banks/contents.ttl"),
+        link.replace("neighbor.ttl", "Tones/deep.ttl"),
+    )?;
+    let choice = std::fs::read_to_string(neighbor.join("neighbor.ttl"))?
+        .replace("urn:test:neighbor", "urn:test:deep")
+        .replace("Neighbor", "Deep preset")
+        .replace("\"8\"", "\"10\"");
+    std::fs::write(deep.join("deep.ttl"), choice)?;
+    std::fs::write(deep.join("Data/tone.bin"), b"table")?;
     let bank = target.path().join("Factory bank");
     std::fs::create_dir_all(bank.join("Nested"))?;
     std::fs::write(bank.join("Half.gain"), "32768")?;
@@ -262,6 +287,15 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
             .any(|s| s == other_asset)
     );
     assert!(!backup.0.windows(reference.len()).any(|s| s == reference));
+    let at = soft
+        .iter()
+        .position(|p| p.name == "Deep preset")
+        .ok_or("missing two-hop preset")?;
+    let deep = soft.remove(at).state.ok_or("missing two-hop state")?;
+    let path = b"Tables.lv2/Banks/Tones/Data/tone.bin";
+    assert!(deep.0.starts_with(b"LV2\x02"));
+    assert!(deep.0.windows(path.len()).any(|s| s == path));
+    assert!(!deep.0.windows(old.len()).any(|s| s == old));
     let local = soft
         .iter()
         .position(|p| p.name == "Local")
@@ -322,6 +356,8 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
             .ends_with(&3f32.to_le_bytes())
     );
     // The old sibling still exists, but a reference cannot look back there.
+    unit.state = Some(deep.clone());
+    assert!(relocated.whole(&unit, 48_000, false).is_err());
     unit.state = Some(backup.clone());
     assert!(relocated.whole(&unit, 48_000, false).is_err());
     unit.state = Some(sibling.clone());
@@ -334,6 +370,25 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
             .0
             .ends_with(&4f32.to_le_bytes())
     );
+    unit.state = Some(deep);
+    assert!(
+        relocated
+            .whole(&unit, 48_000, false)?
+            .0
+            .ends_with(&5f32.to_le_bytes())
+    );
+    for file in [
+        "Banks/contents.ttl",
+        "Banks/Tones/deep.ttl",
+        "Banks/Tones/Data/tone.bin",
+    ] {
+        let path = moved.join("Tables.lv2").join(file);
+        let contents = std::fs::read_to_string(&path)?;
+        std::fs::write(&path, format!("{contents}\n# changed"))?;
+        assert!(relocated.whole(&unit, 48_000, false).is_err(), "{file}");
+        std::fs::write(&path, contents)?;
+    }
+    unit.state = Some(sibling.clone());
     let peer = moved.join("Tables.lv2/second.ttl");
     let text = std::fs::read_to_string(&peer)?;
     std::fs::write(&peer, format!("{text}\n# revised"))?;

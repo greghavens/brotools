@@ -148,7 +148,7 @@ struct Bundle {
     folder: PathBuf,
     facts: Facts,
     read: BTreeSet<PathBuf>,
-    bytes: u64,
+    remaining: AssetBudget,
 }
 impl Bundle {
     fn open(folder: &Path) -> Result<Self> {
@@ -156,7 +156,10 @@ impl Bundle {
             folder: folder.canonicalize()?,
             facts: Facts::default(),
             read: BTreeSet::new(),
-            bytes: 0,
+            remaining: AssetBudget {
+                files: FILES,
+                bytes: BYTES,
+            },
         };
         own.file("manifest.ttl")?;
         Ok(own)
@@ -191,23 +194,44 @@ impl Bundle {
         let path = self
             .place(name)
             .ok_or("one of its files is not in the bundle")?;
-        if self.read.len() >= FILES || !self.read.insert(path.clone()) {
+        if self.remaining.files == 0 || !self.read.insert(path.clone()) {
             return Ok(());
         }
+        self.remaining.files -= 1;
         // Whoever opens a pipe waits for the other end.
         if !std::fs::metadata(&path)?.is_file() {
             return Err(format!("{name} is no file").into());
         }
         let mut text = String::new();
-        let left = BYTES - self.bytes;
+        let left = self.remaining.bytes;
         let file = std::fs::File::open(&path)?;
         file.take(left + 1).read_to_string(&mut text)?;
-        self.bytes += text.len() as u64;
-        if self.bytes > BYTES {
+        self.remaining.bytes = left.saturating_sub(text.len() as u64);
+        if text.len() as u64 > left {
             return Err("its files are too large".into());
         }
         let read = self.facts.read(name, &text);
         read.map_err(|e| format!("{name}, {e}").into())
+    }
+    fn indexed_sheet(
+        &mut self,
+        folder: &Path,
+        file: &str,
+        preset: &Term,
+        uri: &str,
+    ) -> Option<Sheet> {
+        let parent = folder.parent()?;
+        let bundle = folder.file_name()?.to_str()?;
+        if !direct(bundle, 255, 1) || !bundle.ends_with(".lv2") || bundle == ".lv2" {
+            return None;
+        }
+        regular(folder, Path::new("manifest.ttl"))?;
+        // Re-read this one declaration on its own, charging it and the
+        // final sheet to the same limits as ordinary bundle documents.
+        let index = self.remaining.sheet(parent, bundle, file).ok()??;
+        self.remaining
+            .forwarded(parent, bundle, &index, preset, uri)
+            .ok()?
     }
     /// It may be a link out of the bundle, as the program of any other format may. What
     /// that leads to is part of what the bundle is known by.
@@ -382,6 +406,14 @@ const SIBLING: &[u8] = b":sibling:";
 // a filename supplied by the session. The digest also binds that position.
 const INDEXED: &[u8] = b":indexed:";
 
+/// Parsed separately so a declaration cannot borrow a subject, link or
+/// target from another document in the catalog's accumulated graph.
+struct Sheet {
+    file: String,
+    text: String,
+    facts: Facts,
+}
+
 /// Shared across one preset listing or state restore.
 pub struct AssetBudget {
     bytes: u64,
@@ -454,8 +486,56 @@ impl AssetBudget {
         Ok(Some(text))
     }
 
-    // Resolve at most one locally declared state sheet. Sessions without
-    // the declaring slot still require a common sheet or an inline state.
+    fn sheet(&mut self, parent: &Path, bundle: &str, file: &str) -> Result<Option<Sheet>> {
+        let Some(text) = self.metadata(parent, bundle, file)? else {
+            return Ok(None);
+        };
+        let mut facts = Facts::default();
+        facts.read(file, &text)?;
+        Ok(Some(Sheet {
+            file: file.to_owned(),
+            text,
+            facts,
+        }))
+    }
+
+    // Exactly one forwarding index. The state sheet itself must be final.
+    fn forwarded(
+        &mut self,
+        parent: &Path,
+        bundle: &str,
+        index: &Sheet,
+        preset: &Term,
+        uri: &str,
+    ) -> Result<Option<Sheet>> {
+        let Some(next) = forwarding_link(&index.facts, preset, uri) else {
+            return Ok(None);
+        };
+        let file = match index.file.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{next}"),
+            None => next.to_string(),
+        };
+        if !direct(&file, 4096, 32) || file.eq_ignore_ascii_case(&index.file) {
+            return Ok(None);
+        }
+        let Some(sheet) = self.sheet(parent, bundle, &file)? else {
+            return Ok(None);
+        };
+        let facts = &sheet.facts;
+        if facts.explicit_base
+            || !facts.is_a(preset, PRESET)
+            || !applies(facts, preset, uri)
+            || !labelled(facts, preset)
+            || facts.of(preset, SEE_ALSO).next().is_some()
+            || !matches!(single(facts.of(preset, STATE)), Some(Term::Blank(_)))
+        {
+            return Ok(None);
+        }
+        Ok(Some(sheet))
+    }
+
+    // The manifest ordinal alone can select a forwarding index. Keep
+    // unindexed sessions restricted to their original single document.
     fn sibling(
         &mut self,
         root: &Path,
@@ -512,20 +592,32 @@ impl AssetBudget {
             Some(info)
         };
         if let Some((presets, name)) = sheet {
-            let Some(sheet) = self.metadata(parent, bundle, &name)? else {
+            let Some(mut selected) = self.sheet(parent, bundle, &name)? else {
                 return Ok(None);
             };
-            let mut body = Facts::default();
-            body.read(&name, &sheet)?;
+            if let (Some(_), [preset]) = (slot, presets.as_slice())
+                && selected.facts.of(preset, SEE_ALSO).next().is_some()
+            {
+                if forwarding_link(&facts, preset, uri).is_none() {
+                    return Ok(None);
+                }
+                let Some(leaf) = self.forwarded(parent, bundle, &selected, preset, uri)? else {
+                    return Ok(None);
+                };
+                hash.update((selected.text.len() as u64).to_le_bytes());
+                hash.update(selected.text.as_bytes());
+                selected = leaf;
+            }
+            let body = &selected.facts;
             if !presets.iter().any(|preset| {
-                (slot.is_none() || labelled(&facts, preset) || labelled(&body, preset))
-                    && declares_state(&body, preset, uri, key, relative, &name)
+                (slot.is_none() || labelled(&facts, preset) || labelled(body, preset))
+                    && declares_state(body, preset, uri, key, relative, &selected.file)
             }) {
                 return Ok(None);
             }
-            // Leave direct manifest digests byte-compatible with older sessions.
-            hash.update((sheet.len() as u64).to_le_bytes());
-            hash.update(sheet.as_bytes());
+            // Leave direct and single-sheet digests byte-compatible.
+            hash.update((selected.text.len() as u64).to_le_bytes());
+            hash.update(selected.text.as_bytes());
         }
         let Some(asset) = self.digest(parent, path)? else {
             return Ok(None);
@@ -729,6 +821,24 @@ fn one_sheet(
         && leaf != ".ttl"
         && !leaf.eq_ignore_ascii_case("manifest.ttl"))
     .then_some((presets, name))
+}
+
+fn forwarding_link(facts: &Facts, preset: &Term, uri: &str) -> Option<std::sync::Arc<str>> {
+    // Relative subject names could name different presets in each folder.
+    let Term::Name(id) = preset else { return None };
+    let (scheme, rest) = id.split_once(':')?;
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || rest.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        || facts.explicit_base
+        || !facts.is_a(preset, PRESET)
+        || facts.of(preset, &core("port")).next().is_some()
+    {
+        return None;
+    }
+    one_sheet(facts, uri, vec![preset.clone()]).map(|(_, file)| file)
 }
 
 fn declares(facts: &Facts, uri: &str, key: &str, path: &str) -> bool {
@@ -1038,6 +1148,105 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
 }
 
 #[test]
+fn indexed_sibling_stops_at_one_forwarding_sheet() -> Result<()> {
+    use std::{ffi::CString, fs};
+    let home = tempfile::tempdir()?;
+    let plugin = home.path().join("Unit.lv2");
+    let bank = home.path().join("Voices.lv2");
+    fs::create_dir_all(&plugin)?;
+    fs::write(plugin.join("manifest.ttl"), "")?;
+    fs::create_dir_all(bank.join("Bank/Tones"))?;
+    let target = bank.join("Bank/Tones/tone.bin");
+    fs::write(&target, b"asset")?;
+    let full = CString::new(
+        target
+            .canonicalize()?
+            .to_str()
+            .ok_or("invalid fixture path")?,
+    )?;
+    let uri = "urn:test:unit";
+    let key = "urn:test:wave";
+    let header = r#"<urn:test:choice> a <http://lv2plug.in/ns/ext/presets#Preset> ;
+        <http://lv2plug.in/ns/lv2core#appliesTo> <urn:test:unit> ;"#;
+    let link = |name: &str| format!("{header} <{SEE_ALSO}> <{name}> .");
+    let state = format!(
+        r#"{header} <http://www.w3.org/2000/01/rdf-schema#label> "Wave" ;
+        <{STATE}> [ <{key}> "tone.bin"^^<http://lv2plug.in/ns/ext/atom#Path> ] ."#
+    );
+    let manifest = link("Bank/index.ttl");
+    let index = link("Tones/state.ttl");
+    let middle = bank.join("Bank/index.ttl");
+    let leaf = bank.join("Bank/Tones/state.ttl");
+    fs::write(bank.join("manifest.ttl"), &manifest)?;
+    fs::write(&middle, &index)?;
+    fs::write(&leaf, &state)?;
+    let capture = |b: &mut AssetBudget| {
+        b.capture_declared(&plugin, uri, key, full.as_bytes_with_nul(), Some(0))
+    };
+    let bytes = (manifest.len() + index.len() + state.len() + 5) as u64;
+    let mut exact = AssetBudget { files: 4, bytes };
+    let saved = capture(&mut exact)?.ok_or("missing indexed chain")?;
+    assert_eq!((exact.files, exact.bytes), (0, 0));
+    let restore = |b: &mut AssetBudget| b.resolve_preset(&plugin, uri, key, &saved);
+    assert_eq!(
+        restore(&mut AssetBudget::default())?,
+        full.as_bytes_with_nul()
+    );
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, full.as_bytes_with_nul())?
+            .is_none()
+    );
+    for (files, bytes) in [(3, bytes), (4, bytes - 1)] {
+        assert!(capture(&mut AssetBudget { files, bytes })?.is_none());
+        assert!(restore(&mut AssetBudget { files, bytes }).is_err());
+    }
+    for wrong in [
+        link("index.ttl"),
+        link("../state.ttl"),
+        link("Tones/state.ttl>, <extra.ttl"),
+        link("https://example.org/other.ttl"),
+        index.replace("urn:test:choice", "urn:test:other"),
+        index.replace(uri, "urn:test:another"),
+        index.replace("<urn:test:unit>", "<urn:test:unit>, <urn:test:other>"),
+        format!("{index}\n{state}"),
+        format!("@base <Tones/> .\n{}", link("state.ttl")),
+    ] {
+        fs::write(&middle, &wrong)?;
+        assert!(capture(&mut AssetBudget::default())?.is_none(), "{wrong}");
+        assert!(restore(&mut AssetBudget::default()).is_err());
+    }
+    fs::write(&middle, &index)?;
+    for wrong in [
+        state.replace("urn:test:choice", "urn:test:other"),
+        state.replace(uri, "urn:test:another"),
+        state.replace("Wave", " "),
+        state.replace("tone.bin", "../tone.bin"),
+        format!("{state}\n<urn:test:choice> <{SEE_ALSO}> <next.ttl> ."),
+    ] {
+        fs::write(&leaf, &wrong)?;
+        assert!(capture(&mut AssetBudget::default())?.is_none(), "{wrong}");
+        assert!(restore(&mut AssetBudget::default()).is_err());
+    }
+    fs::write(&leaf, state)?;
+    #[cfg(unix)]
+    for path in [&middle, &leaf] {
+        let actual = path.with_extension("original");
+        fs::rename(path, &actual)?;
+        std::os::unix::fs::symlink(&actual, path)?;
+        assert!(capture(&mut AssetBudget::default()).is_err());
+        assert!(restore(&mut AssetBudget::default()).is_err());
+        fs::remove_file(path)?;
+        fs::rename(actual, path)?;
+    }
+    assert_eq!(
+        restore(&mut AssetBudget::default())?,
+        full.as_bytes_with_nul()
+    );
+    Ok(())
+}
+
+#[test]
 fn exhausted_asset_budgets_only_allow_local_discovery() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let root = folder.path();
@@ -1131,6 +1340,16 @@ pub fn presets_with_origin(
     uri: &str,
     mut encode: impl FnMut(u32, Vec<Property>) -> Option<super::presets::State>,
 ) -> Result<Vec<Preset>> {
+    presets_with_references(folder, uri, |slot, values, _| encode(slot, values))
+}
+
+/// The final argument requires verified references for a preset reached
+/// through an index. Never fall back to a captured absolute path there.
+pub fn presets_with_references(
+    folder: &Path,
+    uri: &str,
+    mut encode: impl FnMut(u32, Vec<Property>, bool) -> Option<super::presets::State>,
+) -> Result<Vec<Preset>> {
     let mut room = super::wire::SAYS - 64;
     let mut assets = FILES;
     const SETS: &str = "http://lv2plug.in/ns/ext/presets#";
@@ -1144,7 +1363,10 @@ pub fn presets_with_origin(
     let around = around.into_iter().flatten().flatten().map(|e| e.path());
     let others = around.take(MOST).filter(|p| p != folder);
     let (mut made, kind) = (vec![], format!("{SETS}Preset"));
-    for folder in std::iter::once(folder.to_path_buf()).chain(others) {
+    for (which, folder) in std::iter::once(folder.to_path_buf())
+        .chain(others)
+        .enumerate()
+    {
         if made.len() == super::presets::MOST {
             break;
         }
@@ -1152,13 +1374,30 @@ pub fn presets_with_origin(
             continue;
         };
         let mut bad = BTreeSet::new();
-        for (n, one) in own.facts.all_of(&kind).into_iter().enumerate() {
+        // Preserve the manifest's link before a shared document contributes
+        // links for other entries. Those names are relative to that document.
+        let subjects = own
+            .facts
+            .all_of(&kind)
+            .into_iter()
+            .map(|one| {
+                let link = if which > 0 {
+                    forwarding_link(&own.facts, &one, uri)
+                } else {
+                    None
+                };
+                (one, link)
+            })
+            .collect::<Vec<_>>();
+        for (n, (one, link)) in subjects.into_iter().enumerate() {
             let is = |t: &Term| matches!(t, Term::Name(n) if **n == *uri);
             if !own.facts.of(&one, &core("appliesTo")).any(is) {
                 continue;
             }
-            let see = "http://www.w3.org/2000/01/rdf-schema#seeAlso";
-            let files = own.facts.of(&one, see).cloned().collect::<Vec<_>>();
+            let files = match &link {
+                Some(file) => vec![Term::Name(file.clone())],
+                None => own.facts.of(&one, SEE_ALSO).cloned().collect::<Vec<_>>(),
+            };
             let mut reads = |file: Term| {
                 let Term::Name(file) = file else { return false };
                 let good = !bad.contains(&file) && own.file(&file).is_ok();
@@ -1172,15 +1411,25 @@ pub fn presets_with_origin(
             if !files.into_iter().all(&mut reads) {
                 continue;
             }
-            let (facts, more) = (&own.facts, "http://lv2plug.in/ns/ext/state#state");
+            let leaf = if let Some(index) = link
+                && own.facts.of(&one, SEE_ALSO).nth(1).is_some()
+            {
+                let Some(sheet) = own.indexed_sheet(&folder, &index, &one, uri) else {
+                    continue;
+                };
+                Some(sheet)
+            } else {
+                None
+            };
+            let facts = leaf.as_ref().map_or(&own.facts, |s| &s.facts);
             let name = facts.text(&one, "http://www.w3.org/2000/01/rdf-schema#label");
             let Some(name) = name else { continue };
-            let mut states = facts.of(&one, more);
+            let mut states = facts.of(&one, STATE);
             let state = match (states.next(), states.next()) {
                 (None, None) => None,
                 (Some(node), None) => {
                     let Some(saved) = properties(facts, node, &folder, &mut assets)
-                        .and_then(|values| encode(n as u32, values))
+                        .and_then(|values| encode(n as u32, values, leaf.is_some()))
                     else {
                         continue;
                     };
