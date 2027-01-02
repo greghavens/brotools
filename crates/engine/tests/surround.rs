@@ -624,6 +624,37 @@ fn down_mixer_bypass_uses_the_ordinary_stereo_weights() -> Result<()> {
         }
         doc.tracks[channels / 2].inserts.clear();
         assert!(play(&doc)? == bypass);
+
+        // Ordinary Commit routes the new pairs straight to the master.
+        // Their speaker assignments must survive even with no sends or bus name.
+        let options = Commit {
+            tracks: [channels / 2].into(),
+            up_to: None,
+            range: None,
+            consolidate: true,
+            volume: false,
+            pan: false,
+            sends: true,
+            groups: true,
+            after_last: false,
+            source: CommitSource::Inactive,
+        };
+        let made = doc.commit_tracks(
+            &project,
+            &mut MediaPool::default(),
+            &options,
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        assert_eq!(made.tracks.len(), channels / 2);
+        assert!(play(&doc)? == bypass);
+        let saved = dir.path().join(format!("Committed {channels}.brotools"));
+        doc.save_new(&saved)?;
+        let loaded = Session::load(&saved)?;
+        for (pair, i) in made.tracks.into_iter().enumerate() {
+            assert_eq!(loaded.tracks[i].routing.pair, Some((layout, pair as u8)));
+        }
+        assert!(play(&loaded)? == bypass);
     }
     Ok(())
 }
