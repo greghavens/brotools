@@ -1535,7 +1535,7 @@ impl Studio {
                 let files = new.iter();
                 let files = files.filter_map(|(t, c)| Some((*t, c.first()?.clone())));
                 let files = files.collect::<Vec<_>>();
-                let earlier = match &punches {
+                let mut earlier = match &punches {
                     Some(punches) => {
                         for (track, missed) in cut(&mut new, &kept, punches) {
                             // Both sides of a pair miss the same ones.
@@ -1555,6 +1555,9 @@ impl Studio {
                     }
                     None => split(&mut new, whole),
                 };
+                for (track, clips) in new.iter_mut().chain(earlier.iter_mut().flatten()) {
+                    next.identify_take(*track, clips);
+                }
                 let length =
                     u64::from(before.sample_rate) * u64::from(self.preferences.usual.punch) / 1000;
                 // What goes into an old recording is no clip of its own.
