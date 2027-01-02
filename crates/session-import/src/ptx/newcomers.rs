@@ -682,12 +682,16 @@ fn save_each(
 /// The final file has shed the template strips. Every repeated label
 /// must still belong to its intended row, even with identical clips.
 pub(super) fn verify_mono(seed_file: &str, out: &Rewritten, opened: &Session) -> Result<()> {
+    let fail = "the tracks sharing a name could not be identified on reopening";
+    let expected = out.reopened.tracks.iter().map(|t| &t.name);
+    if !expected.eq(opened.tracks.iter().map(|t| &t.name)) {
+        return Err(fail.into());
+    }
     let mut labels = BTreeSet::new();
     if opened.tracks.iter().all(|t| labels.insert(&t.name)) {
         return Ok(());
     }
     let doc = Document::decode(&out.bytes)?;
-    let fail = "the tracks sharing a name could not be identified on reopening";
     let Ok(Some(mixer)) = &doc.mixer else {
         return Err(fail.into());
     };
@@ -721,8 +725,13 @@ pub(super) fn verify_mono(seed_file: &str, out: &Rewritten, opened: &Session) ->
             || strip.id != add::identifier(&seed(seed_file, of))
             || !lists.insert(list)
             || doc.playlists.get(list).is_none_or(|p| p.name != track.name)
-            || save::find(&out.reopened.tracks, own)
-                .is_none_or(|t| t.name != track.name || !save::same_clips(&t.clips, &track.clips))
+            || save::find(&out.reopened.tracks, own).is_none_or(|t| {
+                t.name != track.name
+                    || t.routing != track.routing
+                    || t.mute != track.mute
+                    || t.props.comments != track.props.comments
+                    || !save::same_clips(&t.clips, &track.clips)
+            })
         {
             return Err(fail.into());
         }
