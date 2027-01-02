@@ -143,9 +143,9 @@ impl Track {
 
 impl Session {
     /// A delay baked into one file would restart at the loop boundary instead
-    /// of finishing the previous pass. Only move it across a static bus when
-    /// every input has the same timing and the combined delay fits.
-    fn common_input_offset(&self, job: &Job) -> Option<i64> {
+    /// of finishing the previous pass. Each distinct timing needs its own
+    /// output track. Only move delays across a static bus when they fit.
+    fn input_offsets(&self, job: &Job) -> Option<BTreeSet<i64>> {
         let bus = &self.tracks[job.track];
         if !bus.routing.auxiliary
             || !self.is_compensated()
@@ -165,7 +165,22 @@ impl Session {
             return None;
         }
         let limit = delays::delay_limit(self.sample_rate) as u64;
-        let mut common = None;
+        if bus.props.delay.offset.unsigned_abs() > limit {
+            return None;
+        }
+        if job.split
+            && (bus.routing.wide.is_some()
+                || !bus.routing.sends.is_empty()
+                || bus.props.surround.is_some()
+                || self.grouping.saturation.active(bus)
+                || !bus.clips.is_empty()
+                || bus.midi.is_some()
+                || !bus.props.groups.is_empty()
+                || bus.kind() != crate::Kind::Auxiliary)
+        {
+            return None;
+        }
+        let mut offsets = BTreeSet::new();
         for i in self.feeding(job, false) {
             if i == job.track {
                 continue;
@@ -180,18 +195,58 @@ impl Session {
                     .iter()
                     .any(|s| s.bus == bus.name && s.rides())
                 || delay.offset_off
-                || delay.offset == 0
                 || delay.offset.unsigned_abs() > limit
-                || common.is_some_and(|offset| offset != delay.offset)
+                || bus
+                    .props
+                    .delay
+                    .offset
+                    .checked_add(delay.offset)?
+                    .unsigned_abs()
+                    > limit
+                || job.split
+                    && (t.kind() != crate::Kind::Audio
+                        || !t.routing.sends.is_empty()
+                        || t.clips.is_empty()
+                        || self.source(i).is_err()
+                        || self.grouping.saturation.active(t)
+                        || !t.gain_points.is_empty()
+                        || !t.trim_points().is_empty()
+                        || !t.pan_points.is_empty()
+                        || !t.mute_points.is_empty()
+                        || t.props.surround.is_some()
+                        || !self.masters(i).is_empty()
+                        || self.switchers(i).iter().any(|&n| n != i))
             {
                 return None;
             }
-            common = Some(delay.offset);
+            offsets.insert(delay.offset);
+            if !job.split && offsets.len() > 1 {
+                return None;
+            }
         }
-        let offset = common?;
-        let total = bus.props.delay.offset.checked_add(offset)?;
-        (bus.props.delay.offset.unsigned_abs() <= limit && total.unsigned_abs() <= limit)
-            .then_some(offset)
+        Some(offsets)
+    }
+    /// One complete bus with simple direct inputs. No automatic change to
+    /// the number of tracks in an ordinary commit.
+    fn split_offsets(&self, options: &Commit) -> Option<BTreeSet<i64>> {
+        let &i = options.tracks.first()?;
+        self.source(i).ok()?;
+        if options.up_to.is_some()
+            || options.range.is_some()
+            || options.tracks.len() != 1
+            || self.sides(i).len() != 1
+        {
+            return None;
+        }
+        self.input_offsets(&Job {
+            split: true,
+            ..Job::new(i, 0)
+        })
+        .filter(|set| set.len() > 1)
+    }
+    /// How many output tracks a split commit would make, when available.
+    pub fn split_commit_count(&self, options: &Commit) -> Option<usize> {
+        self.split_offsets(options).map(|set| set.len())
     }
     /// Put the sound of these tracks on new audio tracks.
     pub fn commit_tracks(
@@ -201,6 +256,32 @@ impl Session {
         options: &Commit,
         reserved: &Reserved,
         watch: &Watch,
+    ) -> Result<Committed> {
+        self.commit_jobs(project, pool, options, reserved, watch, None)
+    }
+    /// Print one track per input delay, refusing unsupported mixes before
+    /// creating files. The original track is handled once for all groups.
+    pub fn commit_split_offsets(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        options: &Commit,
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<Committed> {
+        let offsets = self
+            .split_offsets(options)
+            .ok_or("Select a whole static stereo bus with different direct audio input offsets")?;
+        self.commit_jobs(project, pool, options, reserved, watch, Some(offsets))
+    }
+    fn commit_jobs(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        options: &Commit,
+        reserved: &Reserved,
+        watch: &Watch,
+        split: Option<BTreeSet<i64>>,
     ) -> Result<Committed> {
         // Both sides of a linked pair are one track.
         let mut options = options.clone();
@@ -222,8 +303,21 @@ impl Session {
                 whole: options.consolidate,
                 ..Job::new(i, track.reach(options.up_to)?)
             };
-            job.input_offset = self.common_input_offset(&job).unwrap_or(0);
-            jobs.push(job);
+            if let Some(offsets) = &split {
+                for &input_offset in offsets {
+                    jobs.push(Job {
+                        split: true,
+                        input_offset,
+                        ..job.clone()
+                    });
+                }
+            } else {
+                job.input_offset = self
+                    .input_offsets(&job)
+                    .and_then(|s| s.first().copied())
+                    .unwrap_or(0);
+                jobs.push(job);
+            }
         }
         let last = *options.tracks.last().ok_or("select a track first")?;
         let wide = |j: &&Job| self.tracks[j.track].routing.wide.is_some();
