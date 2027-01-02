@@ -2703,6 +2703,115 @@ fn matching_channels() -> Result<()> {
             assert_eq!(output[i], reference[i]);
         }
     }
+    // Channel four is listed first in iXML and is the only match by name.
+    let poly = dir.path().join("Poly.wav");
+    let file = fs::File::create_new(&poly)?;
+    let mut writer = WavTake::new(&file, 4, 48000)?;
+    for _ in 0..100 {
+        for sample in [0.1, 0.2, 0.3, -0.4] {
+            writer.write_sample(sample)?;
+        }
+    }
+    writer.finalize()?;
+    stamp(&file, 990)?;
+    drop(file);
+    tags(
+        &poly,
+        "Guide</NAME><INTERLEAVE_INDEX>4</INTERLEAVE_INDEX></TRACK><TRACK><INTERLEAVE_INDEX>1</INTERLEAVE_INDEX></TRACK><TRACK><INTERLEAVE_INDEX>3</INTERLEAVE_INDEX></TRACK><TRACK><INTERLEAVE_INDEX>2</INTERLEAVE_INDEX><NAME>Room",
+        7,
+    )?;
+    let bytes = fs::read(&poly)?;
+    let list = find(&original)?;
+    let filtered = list
+        .filtered(0, [false, false, false, false, true, false], false)
+        .filter(|(i, _, _)| list.needs_extraction(*i))
+        .collect::<Vec<_>>();
+    assert_eq!(filtered.len(), 1);
+    let (index, _, offset) = filtered[0];
+    assert_eq!((list.side(index), offset), (Some(3), 40));
+    let mut changed = original.clone();
+    assert!(
+        list.replace(&mut changed, &project, (0, 0), index, &watch)
+            .is_err()
+    );
+    assert_eq!(changed, original);
+    let folder = dir.path().join("Audio Files");
+    fs::create_dir_all(&folder)?;
+    let occupied = folder.join("Poly Ch 4-01.wav");
+    fs::write(&occupied, b"earlier")?;
+    let extract = |stop: &Watch| {
+        list.extract(
+            &original,
+            &project,
+            (0, 0),
+            index,
+            &Default::default(),
+            stop,
+        )
+    };
+    let stop = Watch::default();
+    stop.cancel();
+    assert!(extract(&stop).is_err());
+    let (parts, made) = extract(&watch)?;
+    assert_eq!(fs::read(&occupied)?, b"earlier");
+    assert_eq!(fs::read(&poly)?, bytes);
+    assert_eq!(brotools_engine::time_reference(&made)?, Some(990));
+    assert_eq!(brotools_engine::inspect_wav(&made)?.1, 100);
+    assert_eq!(parts[1].props.channel, None);
+    assert_eq!((parts[1].offset, parts[1].frames), (40, 20));
+    changed.tracks[0].clips.splice(0..1, parts);
+    let poly_save = dir.path().join("Extracted.brotools");
+    changed.save_new(&poly_save)?;
+    assert_eq!(Session::load(&poly_save)?, changed);
+    let played = render(&changed)?;
+    for i in 2450..2600 {
+        if (2510..2530).contains(&i) {
+            assert!((played[i][0] + 4. * reference[i][0]).abs() < 1e-6);
+        } else {
+            assert_eq!(played[i], reference[i]);
+        }
+    }
+    let mut different = bytes;
+    *different.last_mut().unwrap() ^= 1;
+    fs::write(&poly, different)?;
+    assert!(extract(&watch).is_err());
+    assert_eq!(fs::read_dir(&folder)?.count(), 2);
+    use brotools_engine::Depth;
+    for (width, depth) in [(3, Depth::Int16), (32, Depth::Int24), (33, Depth::Float)] {
+        let path = dir.path().join(format!("Width{width}.wav"));
+        let file = fs::File::create_new(&path)?;
+        let mut writer = WavTake::with_depth(&file, width, 48000, depth)?;
+        for _ in 0..100 {
+            for i in 0..width {
+                writer.write_sample(if i + 1 == width { -0.75 } else { 0.25 })?;
+            }
+        }
+        writer.finalize()?;
+        stamp(&file, 990)?;
+        drop(file);
+        let path = path.canonicalize()?;
+        let list = find(&original)?;
+        let rows = list
+            .choices(0)
+            .filter(|(_, p, _)| *p == path)
+            .collect::<Vec<_>>();
+        if width > 32 {
+            assert!(rows.is_empty());
+            continue;
+        }
+        assert_eq!(rows.len(), usize::from(width));
+        let i = rows.last().unwrap().0;
+        assert_eq!(list.side(i), Some(width as u8 - 1));
+        let (_, made) =
+            list.extract(&original, &project, (0, 0), i, &Default::default(), &watch)?;
+        let mono = brotools_engine::open_audio(&made)?;
+        assert_eq!(mono.spec().channels, 1);
+        assert_eq!(
+            mono.into_samples::<f32>()
+                .collect::<hound::Result<Vec<_>>>()?,
+            [-0.75; 100]
+        );
+    }
     matches.replace(&mut doc, &project, (0, 0), choice, &watch)?;
     let clip = &doc.tracks[0].clips[0];
     assert_eq!((clip.start, clip.offset, clip.frames), (2500, 30, 50));

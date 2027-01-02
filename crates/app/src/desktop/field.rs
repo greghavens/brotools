@@ -1,11 +1,21 @@
 //! Optional external BWF search. Confirm a channel before editing a guide.
 use super::*;
-use brotools_engine::{Clip, FieldMatches, Watch};
+use brotools_engine::{Clip, FieldMatches, NewFile, Watch, discard};
 use std::{ops::Range, sync::Arc, thread, time::Duration};
 
+// The search may be closed or its selection changed while extraction
+// finishes. Unclaimed replies still own and retire their new media.
+struct Pending(Option<NewFile>);
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            let _ = discard(&[file], "Field edit cancelled".into());
+        }
+    }
+}
 enum Reply {
     Found(Box<FieldMatches>),
-    Checked(Vec<Clip>),
+    Checked(Vec<Clip>, Pending),
 }
 type Job = thread::JoinHandle<std::result::Result<Reply, String>>;
 
@@ -192,14 +202,20 @@ impl Search {
         if let Some(job) = self.job.take_if(|j| j.is_finished()) {
             match job.join().map_err(|_| "field recorder search stopped")?? {
                 Reply::Found(matches) => self.matches = Some(matches),
-                Reply::Checked(clip) => {
-                    studio.exchange_parts(
-                        self.target,
-                        Some(&self.range),
-                        &self.original,
-                        clip,
-                        "Replaced field recorder channel",
-                    )?;
+                Reply::Checked(clip, mut made) => {
+                    studio
+                        .exchange_parts(
+                            self.target,
+                            Some(&self.range),
+                            &self.original,
+                            clip,
+                            "Replaced field recorder channel",
+                        )
+                        .map_err(|e| match made.0.take() {
+                            Some(file) => discard(&[file], e),
+                            None => e,
+                        })?;
+                    made.0.take();
                     return Ok(false);
                 }
             }
@@ -238,7 +254,9 @@ impl Search {
                 egui::ScrollArea::vertical().max_height(260.).show_rows(ui,height,rows.len(),|ui,range|{
                     for &(index,file,offset) in &rows[range] {
                         let name=file.file_name().unwrap_or_default().to_string_lossy();
-                        let side=match found.side(index){Some(0)=>" · Left",Some(1)=>" · Right",_=>""};
+                        let side=match found.side(index){
+                            Some(i) if found.needs_extraction(index)=>format!(" · Channel {} · mono copy",i+1),
+                            Some(0)=>" · Left".to_string(),Some(1)=>" · Right".to_string(),_=>String::new()};
                         ui.selectable_value(&mut self.selected,Some(index),format!("{name}{side} · offset {offset} samples"));
                     }
                 });
@@ -248,9 +266,13 @@ impl Search {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
             ui.separator();
+            let extract=self.matches.as_ref().zip(self.selected).is_some_and(|(found,i)|found.needs_extraction(i));
+            if extract {
+                ui.label("Save the full channel as a new 32-bit float mono WAV in Audio Files. The copy keeps the original time. Other metadata stays in the source.");
+            }
             ui.horizontal(|ui|{
                 cancel=ui.button("Cancel").clicked();
-                choose=ui.add_enabled(self.selected.is_some() && self.matches.is_some(),egui::Button::new("Replace Channel")).clicked();
+                choose=ui.add_enabled(self.selected.is_some() && self.matches.is_some(),egui::Button::new(if extract {"Extract and Replace"} else {"Replace Channel"})).clicked();
             });
         });
         if cancel {
@@ -259,14 +281,21 @@ impl Search {
         if choose && let (Some(found), Some(index)) = (self.matches.take(), self.selected) {
             let doc = studio.doc.clone().ok_or("open a session")?;
             let (path, at, watch) = (self.path.clone(), self.target, self.stop.clone());
+            let reserved = studio.history.reserved(&path, &doc);
             self.job = Some(
                 thread::Builder::new()
                     .name("check-field-channel".into())
                     .spawn(move || {
-                        found
-                            .replacement(&doc, &path, at, index, &watch)
-                            .map(Reply::Checked)
-                            .map_err(|e| e.to_string())
+                        if found.needs_extraction(index) {
+                            found
+                                .extract(&doc, &path, at, index, &reserved, &watch)
+                                .map(|(parts, file)| Reply::Checked(parts, Pending(Some(file))))
+                        } else {
+                            found
+                                .replacement(&doc, &path, at, index, &watch)
+                                .map(|parts| Reply::Checked(parts, Pending(None)))
+                        }
+                        .map_err(|e| e.to_string())
                     })?,
             );
             ctx.request_repaint();
@@ -277,6 +306,14 @@ impl Search {
 
 #[test]
 fn channel_exchange_rechecks_selection_and_undoes_once() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("Unclaimed.wav");
+    let file = std::fs::File::create_new(&path)?;
+    drop(Reply::Checked(
+        Vec::new(),
+        Pending(Some(NewFile::made(path.clone(), Some(file)))),
+    ));
+    assert!(!path.exists());
     let mut w = tools::tests::Window::new()?;
     let studio = &mut w.studio;
     let doc = studio.doc.as_ref().unwrap();
