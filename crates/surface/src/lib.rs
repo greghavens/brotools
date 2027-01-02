@@ -16,6 +16,8 @@ pub mod clock_source;
 mod codec;
 mod command8;
 mod console;
+#[cfg(target_os = "linux")]
+mod desk_link;
 mod digi;
 mod diginet;
 mod driver;
