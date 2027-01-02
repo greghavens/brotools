@@ -825,6 +825,33 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
             .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
             .is_none()
     );
+    // The same spelling beside the manifest and beside the actual sheet
+    // identifies different files. Even matching bytes must not cross-bind.
+    let sub = bank.join("Tones");
+    fs::create_dir_all(sub.join("Media"))?;
+    fs::write(sub.join("tone.ttl"), declaration)?;
+    fs::write(sub.join("Media/tone.wav"), b"wave")?;
+    fs::write(&manifest, index.replace("tone.ttl", "Tones/tone.ttl"))?;
+    let inner = absolute_path(&sub)?;
+    let nested = AssetBudget::default()
+        .capture_preset(&plugin, uri, key, &inner)?
+        .ok_or("missing nested preset sheet")?;
+    assert_eq!(restore(uri, key, &nested)?, inner);
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+            .is_none()
+    );
+    fs::write(
+        sub.join("tone.ttl"),
+        declaration.replace("Media/tone.wav", "../Media/tone.wav"),
+    )?;
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+            .is_none()
+    );
+    assert!(restore(uri, key, &nested).is_err());
     fs::write(&manifest, index)?;
     fs::write(&sheet, declaration)?;
     let mut limit = AssetBudget {
