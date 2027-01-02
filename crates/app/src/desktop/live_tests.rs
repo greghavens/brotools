@@ -315,6 +315,7 @@ fn a_selection_sets_the_range_and_a_second_take_replaces_only_that() -> Result<(
 #[test]
 fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()> {
     follow_recordings()?;
+    follow_shared_warps()?;
     let mut desk = Desk::new()?;
     // One mono track, and a stereo one with a file for each side.
     desk.studio.doc.as_mut().unwrap().split_stereo = true;
@@ -402,6 +403,116 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
     assert_eq!((clip.start, clip.frames), (3000, first[0].frames + 2000));
     Ok(())
 }
+fn follow_shared_warps() -> Result<()> {
+    use brotools_engine::{Elastic, Take, WarpEdit};
+    let mut desk = Desk::new()?;
+    desk.studio.doc.as_mut().unwrap().split_stereo = true;
+    desk.arm(&[3]);
+    desk.record()?;
+    desk.step(80);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let pair = desk.clips(3)[0].clone();
+    let r = pair.right.clone().unwrap();
+    let original = pair
+        .files()
+        .map(|(p, _)| std::fs::read(desk.dir.path().join(p)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut doc = desk.studio.doc.clone().unwrap();
+    let tracks = [1, 2].into();
+    doc.set_elastic(&tracks, Some(Elastic::Monophonic))?;
+    doc.stretch_live(&tracks, true)?;
+    doc.tracks[1].clips = vec![pair.clone()];
+    let tune = |doc: &mut Session| -> Result<()> {
+        let files = doc.warp_clips(
+            &desk.studio.path,
+            &mut Default::default(),
+            &[((1, 0), WarpEdit::Tune(150, pair.frames))],
+            &Default::default(),
+            &Default::default(),
+        )?;
+        assert!(files.is_empty());
+        Ok(())
+    };
+    tune(&mut doc)?;
+    let wide = doc.tracks[1].clips.remove(0);
+    let mut locked = wide.clone();
+    locked.props.lock.time = true;
+    doc.loose = vec![wide.clone(), locked.clone()];
+    for i in [1, 2] {
+        let mut c = pair.clone();
+        c.right = None;
+        if i == 2 {
+            c.media = r.media.clone();
+            c.sha256 = r.sha256.clone();
+        }
+        doc.tracks[i].take = Some(Take {
+            group: 7,
+            lane: 0,
+            side: i as u8,
+        });
+        doc.tracks[i].clips = vec![c];
+    }
+    tune(&mut doc)?;
+    for (split, protect) in [(true, false), (true, true), (false, false)] {
+        doc.split_stereo = split;
+        doc.tracks[2].clips[0].props.lock.edit = protect;
+        desk.studio.refresh(
+            doc.clone(),
+            desk.studio.path.clone(),
+            desk.studio.pool.clone(),
+        )?;
+        let before = desk.studio.doc.clone();
+        desk.studio.tape.mode = live::Mode::Destructive;
+        desk.studio.tape.follow_destructive = true;
+        desk.studio.span = Some(tools::Span::over(3..=3, &(3000..9000)));
+        desk.record()?;
+        desk.land();
+        let now = desk.studio.doc.as_ref().unwrap();
+        let fresh = &desk.clips(3)[0];
+        assert_ne!(fresh.media, pair.media);
+        assert_eq!(fresh.right.is_some(), split);
+        let updated = &now.loose[0];
+        let warp = updated.props.warp.as_ref().unwrap();
+        assert_eq!(warp.cents, 150);
+        assert_eq!(warp.marks, wide.props.warp.as_ref().unwrap().marks);
+        assert_eq!(updated.media, fresh.media);
+        assert_eq!(updated.right, fresh.right);
+        assert_eq!(warp.media, fresh.media);
+        assert_eq!(warp.right, fresh.right);
+        assert_eq!(warp.cuts.len(), if split { 2 } else { 0 });
+        assert_eq!(now.loose[1], locked);
+        if split && !protect {
+            assert_eq!(warp.cuts[0].media, fresh.media);
+            assert_eq!(warp.cuts[1], fresh.right.clone().unwrap());
+            for t in [1, 2] {
+                let c = &desk.clips(t)[0];
+                assert_eq!(c.media, warp.cuts[t - 1].media);
+                assert_eq!(c.sha256, warp.cuts[t - 1].sha256);
+                assert_eq!(c.props.warp.as_ref().unwrap().cuts, warp.cuts);
+            }
+        } else {
+            for t in [1, 2] {
+                assert_eq!(desk.clips(t)[0], doc.tracks[t].clips[0]);
+            }
+        }
+        let save = desk
+            .dir
+            .path()
+            .join(format!("Shared-{split}-{protect}.brotools"));
+        now.save_new(&save)?;
+        let reopened = Session::load(&save)?;
+        assert_eq!(reopened, *now);
+        reopened.audition(&save, &mut Default::default())?;
+        desk.studio.run(Action::Undo(false))?;
+        assert_eq!(desk.studio.doc, before);
+        for ((p, _), bytes) in pair.files().zip(&original) {
+            assert_eq!(&std::fs::read(desk.dir.path().join(p))?, bytes);
+        }
+    }
+    Ok(())
+}
+
 fn follow_recordings() -> Result<()> {
     use brotools_engine::{Elastic, WarpEdit};
     let mut desk = Desk::new()?;
@@ -421,13 +532,18 @@ fn follow_recordings() -> Result<()> {
     });
     let mut doc = desk.studio.doc.clone().unwrap();
     doc.split_stereo = true;
-    doc.tracks[2].clips = vec![mono.clone()];
+    let mut wide = pair.clone();
+    wide.start = mono.start + mono.frames;
+    doc.tracks[2].clips = vec![mono.clone(), wide];
     doc.set_elastic(&[2].into(), Some(Elastic::Monophonic))?;
     doc.stretch_live(&[2].into(), true)?;
     let files = doc.warp_clips(
         &desk.studio.path,
         &mut Default::default(),
-        &[((2, 0), WarpEdit::Tune(100, mono.frames))],
+        &[
+            ((2, 0), WarpEdit::Tune(100, mono.frames)),
+            ((2, 1), WarpEdit::Tune(100, pair.frames)),
+        ],
         &Default::default(),
         &Default::default(),
     )?;
@@ -448,6 +564,12 @@ fn follow_recordings() -> Result<()> {
     let now = desk.studio.doc.as_ref().unwrap();
     let wide = &desk.clips(3)[0];
     let r = wide.right.as_ref().unwrap();
+    let converted = &desk.clips(2)[1];
+    let map = converted.props.warp.as_ref().unwrap();
+    assert_eq!(converted.media, wide.media);
+    assert_eq!(converted.right, wide.right);
+    assert_eq!(map.cuts[0].media, wide.media);
+    assert_eq!(&map.cuts[1], r);
     assert_eq!(now.loose[0].right, wide.right);
     assert_eq!(now.loose[1].media, wide.media);
     assert_eq!(now.loose[2].media, r.media);
