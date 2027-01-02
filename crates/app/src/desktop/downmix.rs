@@ -186,7 +186,13 @@ impl Window {
                 .add(egui::Slider::new(&mut self.plan.output, -45.0..=12.).suffix(" dB"))
                 .changed();
             if let Some(peaks) = &self.peaks {
-                for &v in &peaks.output {
+                let labels: &[&str] = if peaks.output.len() == 1 {
+                    &["Mono"]
+                } else {
+                    &["L", "R"]
+                };
+                for (&label, &v) in labels.iter().zip(&peaks.output) {
+                    ui.label(label);
                     meter(ui, v);
                 }
             }
@@ -286,14 +292,24 @@ fn printed_peaks_follow_speaker_assignments() -> Result<()> {
     panel.plan.output = 0.;
     panel.plan.trims.get_mut("C").unwrap().invert = true;
     panel.plan.trims.get_mut("R").unwrap().mute = true;
+    let wait = |panel: &mut Window| {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while panel.job.is_some() {
+            assert!(std::time::Instant::now() < until);
+            thread::sleep(Duration::from_millis(2));
+            panel.finish();
+        }
+    };
+    let input = panel.plan.files[0].clone();
+    let original = std::fs::read(&input)?;
+    panel.start(input.clone())?;
+    wait(&mut panel);
+    assert!(panel.message.contains("new output filename"));
+    assert!(panel.peaks.is_none());
+    assert_eq!(std::fs::read(input)?, original);
     let dest = folder.path().join("result.wav");
     panel.start(dest.clone())?;
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    while panel.job.is_some() {
-        assert!(std::time::Instant::now() < until);
-        thread::sleep(Duration::from_millis(2));
-        panel.finish();
-    }
+    wait(&mut panel);
     let _ = ctx.run(Default::default(), |ctx| {
         assert!(!panel.show(ctx));
     });
