@@ -13,7 +13,7 @@ use std::{
     ops::Range,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
-pub use time::{TimeFit, Treatment};
+pub use time::{TimeFit, Treatment, TrimEdge};
 
 /// Longest handle, in seconds.
 pub const MAX_HANDLE: f64 = 60.;
@@ -483,7 +483,7 @@ impl AudioSuite {
     ) -> Result<(Session, u64)> {
         super::render::whole(None, || {
             match self.pass {
-                Pass::Offline(Command::Time(fit)) => {
+                Pass::Offline(Command::Time(fit)) if fit.trim.is_none() => {
                     if !folder.is_dir() {
                         return Err("Choose a time preview folder".into());
                     }
@@ -1063,7 +1063,16 @@ impl<'a> Work<'a> {
                 made.extend(clips);
             }
         }
-        for ((t, _), made) in lane.tracks().into_iter().zip(made) {
+        for ((t, _), mut made) in lane.tracks().into_iter().zip(made) {
+            if let Pass::Offline(Command::Time(TimeFit { trim: Some(_), .. })) = self.job.pass {
+                let old = self
+                    .only
+                    .and_then(|n| self.doc.tracks[t].clips.get(n))
+                    .ok_or("Missing trim source")?;
+                for clip in &mut made {
+                    clip.muted = old.muted;
+                }
+            }
             let mut clips = Vec::new();
             for (n, clip) in self.doc.tracks[t].clips.iter().enumerate() {
                 if self.only.is_some_and(|o| o != n) {

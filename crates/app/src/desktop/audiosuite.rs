@@ -652,13 +652,73 @@ impl Studio {
         self.suites.open.insert(at.unwrap_or(0), own);
         done
     }
+    /// The pointer identifies the trim target even if another clip or span is selected.
+    pub(super) fn time_trim(
+        &mut self,
+        track: usize,
+        index: usize,
+        from_start: bool,
+        to: u64,
+    ) -> Result<()> {
+        use brotools_engine::audiosuite::{Command, Shift, TimeFit, Treatment, TrimEdge};
+        if self.suites.busy() {
+            return Err("Wait for the current render".into());
+        }
+        let doc = self.doc.as_ref().ok_or("Open a session")?;
+        let tracks = clip_members(doc, track, index)?;
+        let c = &doc.tracks[track].clips[index];
+        let end = c
+            .start
+            .checked_add(c.frames)
+            .ok_or("Clip exceeds timeline")?;
+        let length = if from_start {
+            end.checked_sub(to)
+        } else {
+            to.checked_sub(c.start)
+        };
+        let length = length.filter(|&n| n > 0).ok_or("Keep some of the clip")?;
+        if length == c.frames {
+            return Ok(());
+        }
+        let target = Target {
+            tracks: tracks.into_iter().collect(),
+            range: c.start..end,
+            clip: Some(index),
+        };
+        let mode = self.preferences.usual.tce_mode;
+        let mut fit = TimeFit::new(length);
+        fit.treatment = Treatment::Shift(Shift {
+            mode,
+            ..Default::default()
+        });
+        fit.min_pitch = if mode == brotools_engine::Elastic::Monophonic {
+            80
+        } else {
+            40
+        };
+        fit.trim = Some(if from_start {
+            TrimEdge::Start
+        } else {
+            TrimEdge::End
+        });
+        let mut own = Suite::new(0, Choice::Own(spec("trim").ok_or("Trim unavailable")?));
+        own.job = Command::Time(fit).job();
+        own.handle = 0.;
+        self.begin_on(&own, false, Some(target))
+    }
     fn begin_audiosuite(&mut self, own: &Suite, preview: bool) -> Result<()> {
+        self.begin_on(own, preview, None)
+    }
+    fn begin_on(&mut self, own: &Suite, preview: bool, explicit: Option<Target>) -> Result<()> {
         let ring = std::mem::take(&mut self.suites.ring);
         if !preview && self.in_lane() {
             return Err(lane_edit::CLIPS.into());
         }
         self.commit_pending_mix();
-        let target = self.audiosuite_target()?;
+        let target = match explicit {
+            Some(t) => t,
+            None => self.audiosuite_target()?,
+        };
         let allow = self.allowed();
         if !preview {
             // Here a lock can still be asked about.

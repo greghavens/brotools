@@ -1984,8 +1984,22 @@ impl Studio {
                 to,
             ) if self.stretches() => {
                 let start = zone == tools::Zone::TrimStart;
-                let edit = brotools_engine::WarpEdit::Stretch(start, to);
-                self.warp(vec![((track, clip), edit)])?;
+                let ordinary = self
+                    .doc
+                    .as_ref()
+                    .and_then(|doc| doc.tracks.get(track))
+                    .is_some_and(|t| {
+                        t.props.elastic.is_none()
+                            && t.clips
+                                .get(clip)
+                                .is_some_and(|c| c.props.warp.is_none() && !c.holds_notes())
+                    });
+                if ordinary && self.preferences.usual.tce_shift {
+                    self.time_trim(track, clip, start, to)?;
+                } else {
+                    let edit = brotools_engine::WarpEdit::Stretch(start, to);
+                    self.warp(vec![((track, clip), edit)])?;
+                }
             }
             Action::Edge(track, clip, zone, to) => self.trim_edges(&[(track, clip)], zone, to)?,
             Action::ScrubTrim(targets, zone, to) => self.trim_edges(&targets, zone, to)?,

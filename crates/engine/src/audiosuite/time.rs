@@ -13,9 +13,16 @@ pub enum Treatment {
     },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrimEdge {
+    Start,
+    End,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeFit {
     pub treatment: Treatment,
     pub frames: u64,
+    /// For a TC/E trim, which edge the user dragged.
+    pub trim: Option<TrimEdge>,
     pub crossfade_ms: u16,
     pub min_pitch: u16,
     /// 0 favors waveform matching, 100 favors proximity to the original beat.
@@ -25,6 +32,7 @@ impl TimeFit {
     pub fn new(frames: u64) -> Self {
         Self {
             frames,
+            trim: None,
             treatment: Treatment::Duration,
             crossfade_ms: 25,
             min_pitch: 80,
@@ -84,20 +92,43 @@ impl TimeFit {
         {
             return Err("Invalid time processing settings or sample rate".into());
         }
-        let tail = target.range.end
-            ..target
+        let tail = if self.trim == Some(TrimEdge::Start) {
+            if target.clip.is_none() {
+                return Err("An anchored trim requires one complete clip".into());
+            }
+            target
                 .range
-                .start
-                .checked_add(self.frames)
-                .ok_or("Duration exceeds timeline")?;
+                .end
+                .checked_sub(self.frames)
+                .ok_or("Trim starts before the session")?..target.range.start
+        } else {
+            target.range.end
+                ..target
+                    .range
+                    .start
+                    .checked_add(self.frames)
+                    .ok_or("Duration exceeds timeline")?
+        };
         if target.tracks.iter().any(|&i| i >= doc.tracks.len()) {
             return Err("Missing time processing track".into());
         }
         for i in doc.linked(target.tracks.iter().copied()) {
             let t = doc.tracks.get(i).ok_or("Missing time processing track")?;
+            if let Some(edge) = self.trim {
+                let c = target
+                    .clip
+                    .and_then(|n| t.clips.get(n))
+                    .ok_or("Missing trim target")?;
+                if edge == TrimEdge::Start {
+                    c.movable()?;
+                }
+                if c.start != target.range.start || c.frames != source {
+                    return Err("Trim the entire clip first".into());
+                }
+            }
             for (n, c) in t.clips.iter().enumerate() {
                 if !tail.is_empty() && c.overlaps(&tail) {
-                    return Err("Leave space after the selection before expanding it".into());
+                    return Err("Leave space beside the selection before expanding it".into());
                 }
                 if c.overlaps(&target.range)
                     && target.clip.is_none_or(|k| k == n)
@@ -184,6 +215,9 @@ impl TimeFit {
                 line.push(GainPoint { frame, ..*p });
             }
             g.line = line.into();
+        }
+        if self.trim == Some(TrimEdge::Start) {
+            new.start = new.start + source - self.frames;
         }
     }
 }
