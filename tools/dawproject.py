@@ -1,5 +1,6 @@
 """Offline DAWproject stem exchange and plain WAV timeline import."""
 import argparse
+from decimal import Decimal
 import json
 import hashlib
 import math
@@ -153,8 +154,9 @@ def write_controls(track, lane, source, rate, ref):
             continue
         target = key + ref
         if key == "balance":
-            pan = (source[key] + 1) / 2
-            require(2 * pan - 1 == source[key], "cannot preserve normalized balance")
+            position = Decimal(str(source[key]))
+            pan = (position + 1) / 2
+            require(2 * pan - 1 == position, "cannot preserve normalized balance")
             ET.SubElement(channel, tag, id=target, value=str(pan), unit="normalized", min="0", max="1")
             continue
         unit = dict(unit="linear") if key == "gain" else {}
@@ -202,11 +204,13 @@ def read_controls(track, lane, rate):
             key, value = "mute", boolean(v["value"])
         elif item.tag == "Pan":
             v = node(item, "Pan", "value unit min max id")
-            pan = float(v["value"])
-            key, value = "balance", 2 * pan - 1
+            raw = float(v["value"])
+            require(0 <= raw <= 1, "invalid normalized pan")
+            pan = Decimal(str(raw))
+            key, value = "balance", float(2 * pan - 1)
             require(v["unit"] == "normalized" and float(v.get("min", 0)) == 0
-                    and float(v.get("max", 1)) == 1 and 0 <= pan <= 1
-                    and (value + 1) / 2 == pan, "expected normalized stereo balance")
+                    and float(v.get("max", 1)) == 1
+                    and (Decimal(str(value)) + 1) / 2 == pan, "expected normalized stereo balance")
         else:
             v = node(item, "Volume", "unit value id")
             key, value = "gain", float(v["value"])
