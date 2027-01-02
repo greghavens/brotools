@@ -505,15 +505,19 @@ impl Session {
         let mut objects = Vec::new();
         for (t, track) in self.tracks.iter().enumerate() {
             let how = track.props.surround.as_deref();
-            let how = how.filter(|s| s.object && track.has_place());
+            let how = how.filter(|_| track.has_place());
             let plays = track.routing.output.as_ref() == Some(&own.name) && self.is_active(t);
             let Some(how) = how.filter(|_| plays) else {
+                continue;
+            };
+            let Some(gains) = how.object_gains(track.is_automation_off()) else {
                 continue;
             };
             // It is noted by itself on the way to the master, which nobody writes.
             let number = MOST_OUTPUTS + objects.len();
             let into = doc.aside(number);
-            let send = surround::whole(track, into);
+            let mut send = surround::whole(track, into);
+            send.gain_points = gains;
             doc.tracks[t].routing.sends.push(send);
             // Its part of the LFE is still in the bed, as an object has none.
             if let Some(own) = &mut doc.tracks[t].props.surround {
