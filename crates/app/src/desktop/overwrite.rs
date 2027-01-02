@@ -288,13 +288,39 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
 fn end(c: &Clip) -> u64 {
     c.start.saturating_add(c.frames)
 }
+// Appending is limited to the unique last clip, never a gap between
+// clips. The worker checks the recording's actual end and identity.
+fn append_target(doc: &Session, t: usize, at: u64) -> Option<&Clip> {
+    let row = doc.tracks.get(t)?;
+    if row.frozen.is_some() || row.clips.iter().any(|c| end(c) > at) {
+        return None;
+    }
+    let mut last = row.clips.iter().filter(|c| end(c) == at);
+    let c = last.next()?;
+    (last.next().is_none()
+        && c.frames != 0
+        && !c.muted
+        && !c.props.lock.edit
+        && !c.props.lock.time
+        && c.props.groups.is_empty()
+        && c.props.channel.is_none()
+        && c.props.warp.is_none()
+        && !c.holds_notes()
+        && c.fades.is_none()
+        && c.files().all(|(_, hash)| hash.is_some()))
+    .then_some(c)
+}
+
 /// The clips that takes from `at` on go into. The sides of a pair go together.
 pub(super) fn under(doc: &Session, tracks: &BTreeSet<usize>, at: u64) -> BTreeMap<usize, Clip> {
     let one = |t: usize| {
         // The same one that a click there takes.
         let clips = doc.tracks[t].clips.iter().enumerate();
         let here = clips.filter(|(_, c)| c.start <= at && at < end(c));
-        let (_, top) = here.max_by_key(|(n, c)| (c.props.layer, *n))?;
+        let Some((_, top)) = here.max_by_key(|(n, c)| (c.props.layer, *n)) else {
+            let last = append_target(doc, t, at)?;
+            return doc.linked([t]).is_subset(tracks).then(|| last.clone());
+        };
         let plain = !top.muted && !top.props.lock.edit && top.props.groups.is_empty();
         let plain = plain
             && top.props.warp.as_ref().is_none_or(|w| {
@@ -488,7 +514,10 @@ pub(super) fn weave(
     project: &Path,
     reserved: &Reserved,
 ) -> Result<(Clip, Made)> {
-    if new.start < old.start || new.start >= end(old) {
+    if new.start < old.start
+        || new.start > end(old)
+        || (new.start == end(old) && old.props.warp.is_some())
+    {
         return Err("it began beside the clip".into());
     }
     if old
@@ -509,6 +538,25 @@ pub(super) fn weave(
     let (mut before, mut fresh) = (Sides::open(root, old)?, Sides::open(root, new)?);
     if before.0.rate != take.rate {
         return Err("the sample rates differ".into());
+    }
+    if new.start == end(old) {
+        let full = |s: &Source| {
+            old.offset.checked_add(old.frames) == Some(s.frames) && s.rate == take.rate
+        };
+        if !full(&before.0)
+            || !before.1.as_ref().is_none_or(full)
+            || before.wide() != fresh.wide()
+            || old.props.channel.is_some()
+            || old.props.lock.time
+            || old.fades.is_some()
+        {
+            return Err("the last clip does not end at a matching recording boundary".into());
+        }
+        for (media, hash) in old.files() {
+            if hash != Some(brotools_engine::file_sha256(&root.join(media))?.as_str()) {
+                return Err("the recording changed before appending".into());
+            }
+        }
     }
     let split = new.right.is_some();
     let channels = if !split && (before.wide() || fresh.wide()) {
@@ -637,6 +685,13 @@ pub(super) fn put(
     let mut clips = Vec::new();
     for t in tracks {
         let (old, clip) = woven.get(t).ok_or("there is no clip")?;
+        if new
+            .iter()
+            .any(|(row, takes)| row == t && takes.first().is_some_and(|c| c.start == end(old)))
+            && append_target(doc, *t, end(old)) != Some(old)
+        {
+            return Err("the last clip changed before appending".into());
+        }
         let place = next.tracks[*t].clips.iter().position(|c| c == old);
         next.tracks[*t]
             .clips
