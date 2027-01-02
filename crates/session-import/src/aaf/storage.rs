@@ -52,6 +52,18 @@ fn metadata(file: &mut Container, path: &Path) -> Result<Vec<u8>> {
 }
 
 impl Object {
+    /// The embedded stereo PCM profile carries only sample rate, length,
+    /// audio rate, width, channel count, alignment and average byte rate.
+    /// Reject layout, codec, locator and vendor overrides for paired slots.
+    pub fn plain_stereo_pcm(&self) -> Result<bool> {
+        Ok(self.kind == 0x48
+            && self.fields.len() == 7
+            && [0x3001, 0x3002, 0x3d03, 0x3d01, 0x3d07, 0x3d0a, 0x3d09]
+                .into_iter()
+                .all(|id| self.has(id))
+            && self.number(0x3d07)? == 2)
+    }
+
     /// Expand references only on a composition event. List order defines
     /// channel order and the ordinary reference must agree with its first ID.
     pub fn mono_group(&self) -> Result<Option<Vec<Self>>> {
