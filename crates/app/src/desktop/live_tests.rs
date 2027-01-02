@@ -444,6 +444,7 @@ fn follow_rendered_warp() -> Result<()> {
     let fresh = &desk.clips(1)[0];
     let updated = &desk.clips(2)[0];
     assert_ne!(fresh.media, mono.media);
+    overwrite::Rendered::check_refusals(before.as_ref().unwrap(), fresh, &desk.studio.path)?;
     assert_ne!(updated.media, original.media, "{}", desk.studio.status);
     let map = updated.props.warp.as_ref().unwrap();
     assert!(map.live.is_none());
