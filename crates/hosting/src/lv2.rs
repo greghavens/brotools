@@ -1038,6 +1038,105 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
 }
 
 #[test]
+fn indexed_sibling_stops_at_one_forwarding_sheet() -> Result<()> {
+    use std::{ffi::CString, fs};
+    let home = tempfile::tempdir()?;
+    let plugin = home.path().join("Unit.lv2");
+    let bank = home.path().join("Voices.lv2");
+    fs::create_dir_all(&plugin)?;
+    fs::write(plugin.join("manifest.ttl"), "")?;
+    fs::create_dir_all(bank.join("Bank/Tones"))?;
+    let target = bank.join("Bank/Tones/tone.bin");
+    fs::write(&target, b"asset")?;
+    let full = CString::new(
+        target
+            .canonicalize()?
+            .to_str()
+            .ok_or("invalid fixture path")?,
+    )?;
+    let uri = "urn:test:unit";
+    let key = "urn:test:wave";
+    let header = r#"<urn:test:choice> a <http://lv2plug.in/ns/ext/presets#Preset> ;
+        <http://lv2plug.in/ns/lv2core#appliesTo> <urn:test:unit> ;"#;
+    let link = |name: &str| format!("{header} <{SEE_ALSO}> <{name}> .");
+    let state = format!(
+        r#"{header} <http://www.w3.org/2000/01/rdf-schema#label> "Wave" ;
+        <{STATE}> [ <{key}> "tone.bin"^^<http://lv2plug.in/ns/ext/atom#Path> ] ."#
+    );
+    let manifest = link("Bank/index.ttl");
+    let index = link("Tones/state.ttl");
+    let middle = bank.join("Bank/index.ttl");
+    let leaf = bank.join("Bank/Tones/state.ttl");
+    fs::write(bank.join("manifest.ttl"), &manifest)?;
+    fs::write(&middle, &index)?;
+    fs::write(&leaf, &state)?;
+    let capture = |b: &mut AssetBudget| {
+        b.capture_declared(&plugin, uri, key, full.as_bytes_with_nul(), Some(0))
+    };
+    let bytes = (manifest.len() + index.len() + state.len() + 5) as u64;
+    let mut exact = AssetBudget { files: 4, bytes };
+    let saved = capture(&mut exact)?.ok_or("missing indexed chain")?;
+    assert_eq!((exact.files, exact.bytes), (0, 0));
+    let restore = |b: &mut AssetBudget| b.resolve_preset(&plugin, uri, key, &saved);
+    assert_eq!(
+        restore(&mut AssetBudget::default())?,
+        full.as_bytes_with_nul()
+    );
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, full.as_bytes_with_nul())?
+            .is_none()
+    );
+    for (files, bytes) in [(3, bytes), (4, bytes - 1)] {
+        assert!(capture(&mut AssetBudget { files, bytes })?.is_none());
+        assert!(restore(&mut AssetBudget { files, bytes }).is_err());
+    }
+    for wrong in [
+        link("index.ttl"),
+        link("../state.ttl"),
+        link("Tones/state.ttl>, <extra.ttl"),
+        link("https://example.org/other.ttl"),
+        index.replace("urn:test:choice", "urn:test:other"),
+        index.replace(uri, "urn:test:another"),
+        index.replace("<urn:test:unit>", "<urn:test:unit>, <urn:test:other>"),
+        format!("{index}\n{state}"),
+        format!("@base <Tones/> .\n{}", link("state.ttl")),
+    ] {
+        fs::write(&middle, &wrong)?;
+        assert!(capture(&mut AssetBudget::default())?.is_none(), "{wrong}");
+        assert!(restore(&mut AssetBudget::default()).is_err());
+    }
+    fs::write(&middle, &index)?;
+    for wrong in [
+        state.replace("urn:test:choice", "urn:test:other"),
+        state.replace(uri, "urn:test:another"),
+        state.replace("Wave", " "),
+        state.replace("tone.bin", "../tone.bin"),
+        format!("{state}\n<urn:test:choice> <{SEE_ALSO}> <next.ttl> ."),
+    ] {
+        fs::write(&leaf, &wrong)?;
+        assert!(capture(&mut AssetBudget::default())?.is_none(), "{wrong}");
+        assert!(restore(&mut AssetBudget::default()).is_err());
+    }
+    fs::write(&leaf, state)?;
+    #[cfg(unix)]
+    for path in [&middle, &leaf] {
+        let actual = path.with_extension("original");
+        fs::rename(path, &actual)?;
+        std::os::unix::fs::symlink(&actual, path)?;
+        assert!(capture(&mut AssetBudget::default()).is_err());
+        assert!(restore(&mut AssetBudget::default()).is_err());
+        fs::remove_file(path)?;
+        fs::rename(actual, path)?;
+    }
+    assert_eq!(
+        restore(&mut AssetBudget::default())?,
+        full.as_bytes_with_nul()
+    );
+    Ok(())
+}
+
+#[test]
 fn exhausted_asset_budgets_only_allow_local_discovery() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let root = folder.path();
