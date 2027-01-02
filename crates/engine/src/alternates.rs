@@ -40,6 +40,19 @@ fn valid(c: &Clip) -> bool {
     c.props.groups.is_empty() && c.props.warp.is_none() && c.frames > 0
 }
 
+/// Each warp keeps its own recording and source coordinates.
+/// Reusing one must leave its processing mode and timing intact.
+fn compatible_warp(c: &Clip, lane: &Track) -> bool {
+    c.props.warp.as_ref().is_none_or(|w| {
+        !c.holds_notes()
+            && c.props.groups.is_empty()
+            && w.cuts.is_empty()
+            && lane.props.elastic == Some(w.how)
+            && w.live.is_some() == lane.props.real_time
+            && (w.live.is_none()
+                || (w.media == c.media && w.sha256 == c.sha256 && w.right == c.right))
+    })
+}
 fn root(name: &str) -> &str {
     // Keep channel suffixes such as .L. A numbered playlist has a .01 suffix.
     name.rsplit_once('.')
@@ -208,7 +221,7 @@ impl Session {
                 }
             }
         }
-        if guide.props.warp.is_some()
+        if !compatible_warp(guide, lane)
             || guide.frames == 0
             || !matches!(lane.kind(), Kind::Audio | Kind::Instrument)
             || guide.holds_notes() != (lane.kind() == Kind::Instrument)
@@ -216,7 +229,7 @@ impl Session {
             || self.is_aside(at.0)
         {
             return Err(
-                "choose audio or ungrouped MIDI on the main playlist without Elastic Audio".into(),
+                "choose a main playlist clip with compatible Elastic Audio settings, or ungrouped MIDI".into(),
             );
         }
         let family = self.playlists(at.0);
@@ -229,7 +242,10 @@ impl Session {
         let original = guide.row();
         let mut out = vec![];
         let mut collect = |clip: &'a Clip, track: Option<&'a str>, start: Option<u64>| {
-            if !valid(clip) || clip.holds_notes()!=guide.holds_notes()
+            let warped = guide.props.warp.is_some();
+            if !clip.props.groups.is_empty() || clip.frames==0 || clip.holds_notes()!=guide.holds_notes()
+                || warped!=clip.props.warp.is_some()
+                || (warped && (clip.frames!=guide.frames||!compatible_warp(clip,lane)))
                 || !rule.origin(guide,clip)
                 || (grouped && clip.frames!=guide.frames)
                 // Equal tick windows can have different durations in samples.
@@ -367,7 +383,12 @@ impl Alternate<'_> {
             if !next.holds_notes() {
                 for (file, _) in next.files() {
                     let (spec, frames) = wav::inspect(&parent(project).join(file))?;
-                    if frames_at(frames, spec.sample_rate, self.session.sample_rate) < fades.end {
+                    if next.file_length(frames_at(
+                        frames,
+                        spec.sample_rate,
+                        self.session.sample_rate,
+                    ))? < fades.end
+                    {
                         return Err(short.into());
                     }
                 }

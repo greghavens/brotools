@@ -1,7 +1,7 @@
 //! Elastic Audio through the public session API.
 use brotools_engine::{
-    Elastic, Lines, MediaPool, NewFile, Quantize, Reserved, Result, Session, Shape, WarpEdit,
-    Watch, open_audio,
+    Elastic, History, Lines, MediaPool, NewFile, Quantize, Reserved, Result, Session, Shape,
+    WarpEdit, Watch, open_audio,
 };
 use std::path::Path;
 
@@ -222,6 +222,8 @@ fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
             edits.push(WarpEdit::Envelope(-500, 110_000, Some(0)));
         }
         for edit in edits {
+            let previous = (how == Elastic::Monophonic && matches!(edit, WarpEdit::Tune(-500, _)))
+                .then(|| [written.clone(), live.clone()]);
             let voice = live.tracks[0].clips[0].stretched();
             let original = if matches!(edit, WarpEdit::Relocate(..)) {
                 Some(heard(&live, &mut MediaPool::default(), 0, false)?)
@@ -261,6 +263,43 @@ fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
                 "{how:?} {edit:?}"
             );
             assert!(heard(&live, &mut pool, 50_001, true)? == all[50_001..58_193]);
+            if let Some(previous) = previous {
+                for (mut target, source) in previous.into_iter().zip([&written, &live]) {
+                    let mut take = source.tracks[0].clone();
+                    take.name = "Alternate".into();
+                    take.mute = true;
+                    target.tracks.push(take.clone());
+                    let count = files()?;
+                    let list = target.matching_alternates(own, Default::default())?;
+                    assert_eq!(list.len(), 1);
+                    let next = list[0].replacement(&path)?;
+                    assert_eq!(next.props.warp, take.clips[0].props.warp);
+                    target.tracks[1].clips[0].frames -= 1;
+                    assert!(
+                        target
+                            .matching_alternates(own, Default::default())?
+                            .is_empty()
+                    );
+                    target.tracks[1].clips[0].frames += 1;
+                    let before = target.clone();
+                    let mut history = History::default();
+                    history.record(before.clone());
+                    target.tracks[0].clips[0] = next;
+                    assert!(heard(&target, &mut pool, 0, false)? == all);
+                    assert_eq!(target.tracks[1], take);
+                    assert_eq!(files()?, count);
+                    let after = target.clone();
+                    assert!(history.undo(&mut target) && target == before);
+                    assert!(history.redo(&mut target) && target == after);
+                    if target.tracks[0].props.real_time {
+                        target.tracks[0].clips[0].media = "Wrong.wav".into();
+                        assert!(target.matching_alternates(own, Default::default()).is_err());
+                        target = after;
+                    }
+                    target.tracks[0].props.real_time ^= true;
+                    assert!(target.matching_alternates(own, Default::default()).is_err());
+                }
+            }
         }
         // It opens as it was, and becomes a file when that is asked for.
         let saved = dir.path().join(format!("Live {how:?}.brotools"));
