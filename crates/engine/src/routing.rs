@@ -530,6 +530,7 @@ pub(super) struct Graph {
     /// Each strip that another one leads, and that one, which comes before it.
     led: Vec<[usize; 2]>,
     racks: Vec<Rack>,
+    trim_handoff: Option<(Arc<plugins::Live>, [usize; 2])>,
     keys: Vec<[Frame; TILE]>,
     /// What live strips let a listener have of each key.
     own: Vec<[Frame; TILE]>,
@@ -789,6 +790,56 @@ impl Session {
             &mut timing,
         )?;
         Ok(timing)
+    }
+}
+impl crate::Player {
+    /// On the control thread, select one unchanged read-mode Trim on a
+    /// longest path. Any downstream delay would already contain gain
+    /// processed by the new player before its smoothing state arrives.
+    pub fn plan_trim_handoff(
+        &mut self,
+        old: &Arc<plugins::Live>,
+        track: usize,
+        slot: usize,
+    ) -> bool {
+        let Some(graph) = self.graph.as_mut() else {
+            return false;
+        };
+        let Some(live) = self
+            .controls
+            .get(track)
+            .and_then(|t| t.get(slot))
+            .and_then(Option::as_ref)
+        else {
+            return false;
+        };
+        if self.repeat.is_some()
+            || graph.latency == 0
+            || graph.waits.get(track) != Some(&0)
+            || graph.offsets.get(track) != Some(&0)
+            || graph.late.get(track) != Some(&graph.latency)
+            || graph.nodes[track].saturation.is_some()
+            || graph.nodes[track].master.is_none()
+            || !live.same_trim_gain(old, slot, graph.latency)
+        {
+            return false;
+        }
+        graph.trim_handoff = Some((old.clone(), [track, slot]));
+        true
+    }
+    /// Carry only the fixed-size state selected above, once both players
+    /// have rendered through the same delay. Keep their time rings separate.
+    pub fn resume_trim_handoff(&mut self, old: &Self) {
+        if let (Some(graph), Some(prior)) = (&mut self.graph, &old.graph)
+            // A queued player may have been replaced. Borrow the saved
+            // identity so even a stale control is dropped off the callback.
+            && let Some((source,[track,slot])) = &graph.trim_handoff
+            && let Some(Some(live)) = old.controls.get(*track).and_then(|t|t.get(*slot))
+            && Arc::ptr_eq(source,live)
+            && let Some(rack) = prior.racks.get(*track)
+        {
+            graph.racks[*track].resume_trim(rack, *slot);
+        }
     }
 }
 impl Graph {
@@ -1227,6 +1278,7 @@ impl Graph {
                     .filter_map(|(i, t)| Some([i, t.routing.led_by.or(t.routing.ear)?]))
                     .collect(),
                 racks,
+                trim_handoff: None,
                 keys: vec![[[0.; 2]; TILE]; key_count],
                 own: vec![[[0.; 2]; TILE]; key_count],
                 buffers: vec![[[0.; 2]; TILE]; tracks.len()],

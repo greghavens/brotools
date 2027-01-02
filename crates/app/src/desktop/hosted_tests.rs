@@ -1087,19 +1087,36 @@ fn verify_suffix_refusals(studio: &mut Studio, target: usize, count: usize) {
     }
 }
 fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool) -> Result<()> {
-    verify_hosted_pair(counts, target, replace_and_remove, false)
+    verify_hosted_pair(counts, target, replace_and_remove, Peer::Plain)
 }
 #[test]
 fn hosted_peer_keeps_its_inverted_trim_during_edits() -> Result<()> {
-    verify_hosted_pair(&[2, 1], 0, true, true)?;
-    verify_hosted_pair(&[2, 1], 1, true, true)
+    verify_hosted_pair(&[2, 1], 0, true, Peer::Static)?;
+    verify_hosted_pair(&[2, 1], 1, true, Peer::Static)
+}
+#[test]
+fn moving_trim_follows_the_uninterrupted_gain_on_a_longest_hosted_peer() -> Result<()> {
+    verify_hosted_pair(&[2, 1], 0, false, Peer::Moving)?;
+    verify_hosted_pair(&[2, 1], 1, false, Peer::Seeking)?;
+    verify_hosted_pair(&[2, 1], 1, true, Peer::Moving)
+}
+#[derive(PartialEq)]
+enum Peer {
+    Plain,
+    Static,
+    Moving,
+    Seeking,
 }
 fn verify_hosted_pair(
     counts: &[usize],
     target: usize,
     replace_and_remove: bool,
-    peer_trim: bool,
+    peer: Peer,
 ) -> Result<()> {
+    let peer_trim = peer != Peer::Plain;
+    const SEEK: usize = 25_889;
+    let seeking = peer == Peer::Seeking;
+    let moving = peer == Peer::Moving || seeking;
     const SHIFT: usize = 317;
     let count = counts[target];
     use crate::desktop::plugins::Change;
@@ -1139,10 +1156,47 @@ fn verify_hosted_pair(
             let peer = 1 - target;
             let mut trim = Insert::new("trim");
             trim.params.insert("invert".into(), 1.);
+            if moving {
+                // A gradual gain ride and a step every other device block.
+                let gain = &brotools_engine::plugins::spec("trim").unwrap().params[0];
+                let points = (0..1024)
+                    .map(|n| brotools_engine::GainPoint {
+                        frame: n * 256,
+                        gain: gain.spot(if n % 2 == 0 { -18. } else { 0. }),
+                        step: n % 2 != 0,
+                    })
+                    .collect::<Vec<_>>();
+                trim.moves.insert("gain".into(), points.into());
+            }
             doc.tracks[peer].inserts.push(trim);
             Ok([peer].into())
         })?;
     }
+    let uninterrupted = if moving {
+        // Half-level helpers have no other effect on the signal. Replace
+        // them by their exact gains in a single continuous reference pass.
+        let mut reference = desk.studio.doc.clone().unwrap();
+        for (track, &slots) in reference.tracks.iter_mut().zip(counts) {
+            track.inserts.drain(..slots);
+            track.gain *= 0.5f32.powi(slots as i32);
+        }
+        let mut player = reference.prepare(&desk.studio.path)?;
+        let mut frames = vec![[0.; 2]; RATE as usize * 5];
+        player.play();
+        for part in frames.chunks_mut(256) {
+            player.render(part);
+        }
+        if seeking {
+            player.seek(SEEK as u64);
+            player.play();
+            for part in frames[SEEK..].chunks_mut(256) {
+                player.render(part);
+            }
+        }
+        Some(frames)
+    } else {
+        None
+    };
     let ids = desk
         .studio
         .doc
@@ -1163,12 +1217,68 @@ fn verify_hosted_pair(
     desk.studio.run(Action::Play)?;
     assert!(hosts.iter().all(|h| !h.statuses()[0].is_processing()));
     desk.until("processed backing", |s| s.cursor > 8192);
+    if moving {
+        // Keep the replacement's start off the 32-frame automation grid.
+        desk.rig.turn(
+            |out, time, now| {
+                desk.ends
+                    .borrow_mut()
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .render(&mut out[..13 * 4], time, now)
+            },
+            |_, _, _| {},
+        );
+    }
     let mut append = desk.studio.doc.clone().unwrap();
     append.tracks[target].inserts.push(Insert::new("trim"));
     plugs.still(true);
     assert!(desk.studio.hosted_edit(&append).is_none());
     plugs.still(false);
+    if moving && counts[1 - target] < count {
+        assert!(desk.studio.hosted_edit(&append).is_none());
+        return Ok(());
+    }
     assert!(desk.studio.hosted_edit(&append).is_some());
+    if moving {
+        let original = desk.studio.doc.clone().unwrap();
+        for fail in [
+            "changed",
+            "suspended",
+            "bypass",
+            "off",
+            "writing",
+            "saturation",
+        ] {
+            let mut altered = original.clone();
+            let track = &mut altered.tracks[1 - target];
+            let trim = track.inserts.last_mut().unwrap();
+            match fail {
+                "changed" => Arc::make_mut(trim.moves.get_mut("gain").unwrap())[0].gain = 0.,
+                "suspended" => {
+                    trim.suspended.insert("gain".into());
+                }
+                "bypass" => {
+                    trim.moves
+                        .insert("bypass".into(), trim.moves["gain"].clone());
+                }
+                "off" => track.props.automation.mode = brotools_engine::AutomationMode::Off,
+                "writing" => track.props.automation.mode = brotools_engine::AutomationMode::Touch,
+                _ => altered.grouping.saturation.enabled = true,
+            }
+            desk.studio.doc = Some(altered.clone());
+            altered.tracks[target].inserts.push(Insert::new("trim"));
+            assert!(desk.studio.hosted_edit(&altered).is_none(), "{fail}");
+        }
+        desk.studio.doc = Some(original);
+        let delay = desk.studio.playback.as_ref().unwrap().linear_delay;
+        for other in [None, delay.map(|d| d + 1)] {
+            desk.studio.playback.as_mut().unwrap().linear_delay = other;
+            assert!(desk.studio.hosted_edit(&append).is_none());
+        }
+        desk.studio.playback.as_mut().unwrap().linear_delay = delay;
+    }
     if peer_trim {
         let peer = 1 - target;
         let mut changed = append.clone();
@@ -1267,6 +1377,9 @@ fn verify_hosted_pair(
         let delay =
             *counts.iter().max().unwrap() * brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
         let start = old.reached() as usize - delay;
+        if moving {
+            assert_eq!(start % 32, 13);
+        }
         assert!(desk.studio.change_chain(target, change)?);
         let new = desk.studio.playback.as_ref().unwrap().ctrl.clone();
         assert!(!Arc::ptr_eq(&new, &old));
@@ -1282,7 +1395,16 @@ fn verify_hosted_pair(
         let mut heard = 0;
         let mut joined = 0;
         let mut warmed = 0;
+        let mut sought = None;
         while joined < 8 {
+            if seeking && warmed == delay && sought.is_none() {
+                // Full latency primed but not installed. A seek must discard
+                // that history and start over from a different tick phase.
+                assert!(!new.begun.load(Acquire));
+                desk.studio.run(Action::Seek(SEEK as u64))?;
+                assert!(matches!(new.pending_seek(), Ok(Some(_))));
+                sought = Some(heard);
+            }
             assert!(heard < 4 * RATE as usize, "replacement never started");
             let out = desk.rig.turn(
                 |out, time, now| {
@@ -1295,10 +1417,29 @@ fn verify_hosted_pair(
                 },
                 |_, _, _| {},
             );
+            if sought == Some(heard) {
+                assert!(!new.begun.load(Acquire));
+                assert_eq!(old.reached() as usize, SEEK + out.len() / 4);
+                assert!(new.pending_seek() == Ok(None));
+            }
             for frame in out.as_chunks::<4>().0 {
-                let expected = desk.music[(start + heard) % desk.music.len()];
-                let second = desk.music[(start + heard - SHIFT) % desk.music.len()];
-                let reference = [0, 1].map(|i| expected[i] * gain + second[i] * second_gain);
+                let at = if let Some(since) = sought {
+                    let elapsed = heard - since;
+                    // Exclude only the device pipeline after the discontinuity.
+                    if elapsed < delay {
+                        heard += 1;
+                        continue;
+                    }
+                    SEEK + elapsed - delay
+                } else {
+                    start + heard
+                };
+                let expected = desk.music[at % desk.music.len()];
+                let second = desk.music[(at - SHIFT) % desk.music.len()];
+                let reference = match &uninterrupted {
+                    Some(frames) => frames[at],
+                    None => [0, 1].map(|i| expected[i] * gain + second[i] * second_gain),
+                };
                 assert!(
                     (frame[0] - reference[0]).abs() < 1e-6
                         && (frame[1] - reference[1]).abs() < 1e-6,
@@ -1312,7 +1453,7 @@ fn verify_hosted_pair(
                 assert!(all_processing);
                 assert_eq!(warmed, delay);
                 joined += 1;
-            } else if all_processing {
+            } else if all_processing && sought.is_none() {
                 // Each test helper adds 1,536 frames, exactly six simulated
                 // device blocks. The old mix still plays throughout.
                 assert!(first.iter().all(|client| client.is_processing()));
@@ -1322,9 +1463,21 @@ fn verify_hosted_pair(
             desk.look();
             thread::sleep(Duration::from_millis(6));
         }
-        assert_eq!(new.reached() as usize, start + heard + delay);
+        let verified = if let Some(since) = sought {
+            assert!(heard - since >= delay + 8 * 256);
+            assert_eq!(new.reached() as usize, SEEK + heard - since);
+            eprintln!(
+                "Matched {} frames after seek to {SEEK}",
+                heard - since - delay
+            );
+            heard - delay
+        } else {
+            assert!(!seeking);
+            assert_eq!(new.reached() as usize, start + heard + delay);
+            heard
+        };
         eprintln!(
-            "Verified {heard} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, {name} on {target}"
+            "Verified {verified} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, {name} on {target}"
         );
         // Desk polls playback without App::update. Follow the window's
         // retirement path only once the old renderer has really finished.

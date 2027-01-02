@@ -13,18 +13,27 @@ mod tuner;
 /// Keep the original client identities across construction of the next player.
 pub(super) struct HostedEdit {
     effects: Vec<RetainedEffect>,
+    trim: Option<(usize, usize, Arc<brotools_engine::plugins::Live>)>,
     delay: usize,
 }
 impl HostedEdit {
     // The longer path can hide latency added to or removed from the
     // shorter one. Check both ends of the edit independently.
-    fn suffix(inserts: &[Insert], name: &str, rate: u32) -> bool {
+    fn suffix(inserts: &[Insert], name: &str, rate: u32, allow_gain: bool) -> bool {
         match inserts {
             [] => true,
             [effect] => {
                 effect.role() == Some(brotools_engine::plugins::Role::Audio)
                     && !effect.bypass
-                    && effect.moves.is_empty()
+                    && (effect.moves.is_empty()
+                        || (allow_gain
+                            && effect.plugin == "trim"
+                            && effect.suspended.is_empty()
+                            && effect.moves.len() == 1
+                            && effect
+                                .moves
+                                .get("gain")
+                                .is_some_and(|points| !points.is_empty())))
                     && effect.key.is_none()
                     && effect.foreign.is_none()
                     && effect.hardware.is_none()
@@ -38,7 +47,7 @@ impl HostedEdit {
             _ => false,
         }
     }
-    fn retain(&mut self, plugs: &brotools_hosting::Plugs, kept: &[Insert]) -> Option<()> {
+    fn retain(&mut self, plugs: &brotools_hosting::Plugs, kept: &[Insert]) -> Option<usize> {
         use brotools_engine::plugins::Host;
         let mut delay = 0usize;
         for old in kept {
@@ -82,10 +91,15 @@ impl HostedEdit {
         // Delays add in series. Direct paths play in parallel and the
         // shorter path is compensated up to the longest one.
         self.delay = self.delay.max(delay);
-        Some(())
+        Some(delay)
     }
-    pub(super) fn independent(&self, player: &Player) -> bool {
-        player.latency() == self.delay && self.effects.iter().all(RetainedEffect::independent)
+    pub(super) fn independent(&self, player: &mut Player) -> bool {
+        player.latency() == self.delay
+            && self.effects.iter().all(RetainedEffect::independent)
+            && self
+                .trim
+                .as_ref()
+                .is_none_or(|(track, slot, old)| player.plan_trim_handoff(old, *track, *slot))
     }
 }
 
@@ -777,6 +791,7 @@ impl Studio {
         let plugs = self.hosts.plugs()?;
         let mut chain = HostedEdit {
             effects: Vec::new(),
+            trim: None,
             delay: 0,
         };
         let mut paths = 0;
@@ -805,27 +820,43 @@ impl Studio {
             }
             let count = t.inserts.iter().take_while(|i| i.foreign.is_some()).count();
             let (prefix, old) = t.inserts.split_at(count);
-            if prefix.is_empty() || !HostedEdit::suffix(old, &t.name, before.sample_rate) {
+            let same = t.inserts == after.inserts;
+            if prefix.is_empty() || !HostedEdit::suffix(old, &t.name, before.sample_rate, same) {
                 return None;
             }
-            if t.inserts == after.inserts {
-                // Trim is a stateless gain. Rebuilding an unchanged filter
-                // or delay here could reset its history on the other track.
+            let delay = chain.retain(plugs, prefix)?;
+            if same {
+                // Only Trim has no audio history to rebuild. Its gain
+                // smoothing still has to follow the running player.
                 if old.first().is_some_and(|i| i.plugin != "trim") {
                     return None;
+                }
+                if old.first().is_some_and(Insert::is_ridden) {
+                    if play.linear_delay != Some(delay)
+                        || self.looped(self.cursor).is_some()
+                        || t.props.automation.mode != brotools_engine::AutomationMode::Read
+                        || after.props.automation.mode != brotools_engine::AutomationMode::Read
+                        || before.grouping.saturation.enabled
+                        || next.grouping.saturation.enabled
+                        || self.riding.leads(before)
+                        || self.holding()
+                    {
+                        return None;
+                    }
+                    let active = play.inserts.get(n)?.get(count)?.as_ref()?;
+                    chain.trim = Some((n, count, active.clone()));
                 }
             } else {
                 let (current, new) = after.inserts.split_at_checked(count)?;
                 if changed
                     || prefix != current
                     || after.inserts.len() > MAX_INSERTS
-                    || !HostedEdit::suffix(new, &t.name, before.sample_rate)
+                    || !HostedEdit::suffix(new, &t.name, before.sample_rate, false)
                 {
                     return None;
                 }
                 changed = true;
             }
-            chain.retain(plugs, prefix)?;
         }
         changed.then_some(chain)
     }
