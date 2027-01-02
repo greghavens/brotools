@@ -61,6 +61,31 @@ fn saving_replaces_the_file_and_keeps_the_previous_one() {
     assert_eq!(original.replace(same).unwrap(), None);
     assert!(song.backups().is_empty());
 
+    // Note events stay identical while the native layout changes. Neither
+    // the open session nor its recovery copy can be called fully saved.
+    let mut layout = now.clone();
+    let row = layout.tracks.iter().position(|t| t.midi.is_some()).unwrap();
+    layout.show_note_clips(row, true).unwrap();
+    layout.settle(None).unwrap();
+    layout.tracks[row].clips[0].muted = true;
+    layout.tracks[row].clips[0].props.name = Some("Unused take".into());
+    layout.show_note_clips(row, false).unwrap();
+    assert_eq!(layout.tracks[row].midi, now.tracks[row].midi);
+    let written = original.rewrite(&layout).unwrap();
+    assert_eq!(written.edits, 1);
+    assert_eq!(written.missing.len(), 1);
+    assert!(written.missing[0].contains("MIDI clip layout and clip mutes"));
+    assert!(written.bytes == song.raw);
+    assert_eq!(written.reopened, now);
+    let clip = layout.tracks[row].clips.pop().unwrap();
+    layout.loose.push(clip);
+    let written = original.rewrite(&layout).unwrap();
+    assert_eq!(written.edits, 1);
+    assert_eq!(written.missing.len(), 1);
+    assert!(written.missing[0].contains("Unplaced MIDI clips"));
+    assert!(written.bytes == song.raw);
+    assert_eq!(fs::read(&song.path).unwrap(), song.raw);
+
     nudge(&mut now, 10);
     let out = original.rewrite(&now).unwrap();
     assert!(out.missing.is_empty());
