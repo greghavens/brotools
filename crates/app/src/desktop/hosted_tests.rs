@@ -1359,19 +1359,6 @@ fn verify_hosted_pair(
             if paired {
                 assert_ne!(tail[0].moves["gain"], tail[1].moves["gain"]);
             }
-            if paired {
-                let other = 1 - target;
-                for index in counts[other]..counts[other] + 2 {
-                    let mut replaced = append.clone();
-                    let points = replaced.tracks[other].inserts[index]
-                        .moves
-                        .get_mut("gain")
-                        .unwrap();
-                    *points = points.to_vec().into();
-                    assert_eq!(replaced, append);
-                    assert!(desk.studio.hosted_edit(&replaced).is_none());
-                }
-            }
             if let Some((id, _)) = companion {
                 let fixed = &tail[1 - ridden_index];
                 assert_eq!(fixed.plugin, id);
@@ -1522,6 +1509,19 @@ fn verify_hosted_pair(
                 assert_eq!(altered, append);
                 assert!(desk.studio.hosted_edit(&altered).is_none());
             }
+        }
+    }
+    if paired {
+        let other = 1 - target;
+        for index in counts[other]..counts[other] + 2 {
+            let mut replaced = append.clone();
+            let points = replaced.tracks[other].inserts[index]
+                .moves
+                .get_mut("gain")
+                .unwrap();
+            *points = points.to_vec().into();
+            assert_eq!(replaced, append);
+            assert!(desk.studio.hosted_edit(&replaced).is_none());
         }
     }
     if let Some((id, _)) = companion {
