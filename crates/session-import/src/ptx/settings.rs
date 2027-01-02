@@ -488,10 +488,12 @@ fn channel_strip(r: &mut Reader) {
     match r.get("l_Fader Volume On/Off") {
         Some(enabled @ (0. | 1.)) => {
             r.put("fader_on", enabled);
-            if let Some(level) = r.get("d_Fader Volume") {
-                r.put("output", level);
-            } else if enabled == 1. {
-                r.unread.push("d_Fader Volume".into());
+            match r.get("d_Fader Volume") {
+                Some(level @ -96.0..=12.0) => r.put("output", level),
+                _ if enabled == 1. || r.from.contains_key("d_Fader Volume") => {
+                    r.unread.push("d_Fader Volume".into())
+                }
+                _ => {}
             }
         }
         _ => r.unread.push("Fader Volume On/Off".into()),
@@ -524,8 +526,12 @@ fn channel_strip(r: &mut Reader) {
             "d_Exp Depth",
         ]);
     }
-    if let Some(hysteresis) = r.get("d_Exp Hysteresis") {
-        r.put("gate_hysteresis", hysteresis);
+    // This field is a continuous differential in dB. Reject even tiny
+    // excursions outside the supported range before f32 rounding.
+    match r.get("d_Exp Hysteresis") {
+        Some(level @ 0.0..=30.0) => r.put("gate_hysteresis", level),
+        _ if r.from.contains_key("d_Exp Hysteresis") => r.unread.push("Exp Hysteresis".into()),
+        _ => {}
     }
     if let Some(listen) = r.get("l_Sc Listen In/Out") {
         match listen {
@@ -1542,6 +1548,20 @@ mod tests {
         }
         for name in ["Fader Volume On/Off", "Exp Hysteresis", "Sc Listen In/Out"] {
             assert!(!told(&unread, name));
+        }
+        for hysteresis in [-0.001, 30.001, f64::NAN, f64::INFINITY] {
+            let mut invalid = stand_in(PTX_MAKER, "ChSt");
+            let failed = apply(
+                &slot(&[
+                    ("d_Exp Hysteresis", hysteresis),
+                    ("l_Fader Volume On/Off", 1.),
+                    ("d_Fader Volume", 12.001),
+                ]),
+                &mut invalid,
+            );
+            assert!(told(&failed, "Exp Hysteresis") && told(&failed, "d_Fader Volume"));
+            near(&invalid, "gate_hysteresis", 0.);
+            near(&invalid, "output", 0.);
         }
         let mut incomplete = stand_in(PTX_MAKER, "ChSt");
         let missing = apply(
