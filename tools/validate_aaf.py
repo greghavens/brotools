@@ -151,6 +151,28 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
                 nested.segment = child.create_source_clip(nested.slot_id, start=0, length=5)
             master, slot = child, nested
 
+        if issue in ("nested", "nested_sequence", "disconnected", "nested_cycle", "two_roots"):
+            comp.usage = "Usage_TopLevel"
+            child = f.create.CompositionMob("Phrase")
+            child.usage = "Usage_SubClip"
+            f.content.mobs.append(child)
+            trimmed = child.create_timeline_slot(48000)
+            trimmed.segment = master.create_source_clip(slot.slot_id, start=1, length=5)
+            lower = f.create.CompositionMob("Scene")
+            lower.usage = "Usage_TopLevel" if issue == "two_roots" else "Usage_LowerLevel"
+            f.content.mobs.append(lower)
+            layer = lower.create_sound_slot(48000)
+            ref = child.create_source_clip(trimmed.slot_id, start=0, length=5)
+            if issue == "nested_sequence":
+                layer.segment.components.append(ref)
+                layer.segment.length = 5
+            else:
+                layer.segment = ref
+            if issue == "nested_cycle":
+                layer.segment = lower.create_source_clip(layer.slot_id, start=0, length=5)
+            if issue != "disconnected":
+                master, slot = lower, layer
+
         def clip(start, length):
             return master.create_source_clip(slot_id=slot.slot_id, start=start, length=length)
 
@@ -235,6 +257,8 @@ class RoundTrip(unittest.TestCase):
                 self.verify(Path(directory), linked, 2, 2, mapped=True)
             with self.subTest(linked=linked, mixed=True), tempfile.TemporaryDirectory() as directory:
                 self.verify(Path(directory), linked, 2, 2, mixed=True)
+            with self.subTest(linked=linked, nested=True), tempfile.TemporaryDirectory() as directory:
+                self.verify(Path(directory), linked, 2, 2, nested=True)
             for form in ("aiff", "aifc"):
                 with self.subTest(linked=linked, form=form), tempfile.TemporaryDirectory() as directory:
                     self.verify(Path(directory), linked, 2, 2, form=form)
@@ -247,9 +271,11 @@ class RoundTrip(unittest.TestCase):
                         with tempfile.TemporaryDirectory() as directory:
                             self.verify(Path(directory), linked, channels, width)
 
-    def verify(self, root, linked, channels, width, riff=False, mapped=False, mixed=False, form=None):
+    def verify(self, root, linked, channels, width, riff=False, mapped=False, mixed=False, form=None, nested=False):
         chain = channels == 2 and width == 3
         issue = "chain" if chain else "mapped" if mapped else "mixed_edits" if mixed else form
+        if nested:
+            issue = "nested"
         media, source = fixture(root, linked, channels, width, issue, riff)
         original = source.read_bytes()
         audio = media.read_bytes()
@@ -277,12 +303,16 @@ class RoundTrip(unittest.TestCase):
         if chain:
             self.assertEqual(report["composition"], "Test")
             self.assertIn("Omitted non-audio composition Rushes", report["warnings"])
+        if nested:
+            for name in ("Scene", "Phrase"):
+                self.assertIn("nested composition " + name, str(report["warnings"]))
+        trimmed = int(chain or nested)
         if channels == 1 or mapped:
             self.assertIn("Chœur (physical track 2)", str(report["warnings"]))
             self.assertIn("split stereo", str(report["warnings"]))
         self.assertEqual([t["name"] for t in doc["tracks"]], ["Chœur", "Double"])
         self.assertEqual([(c["start"], c["offset"], c["frames"])
-                          for c in doc["tracks"][0]["clips"]], [(3, 2 + int(chain), 3), (6, 1 + int(chain), 1)])
+                          for c in doc["tracks"][0]["clips"]], [(3, 2 + trimmed, 3), (6, 1 + trimmed, 1)])
         output = root / "render.wav"
         result = run("render", project, output)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -295,7 +325,7 @@ class RoundTrip(unittest.TestCase):
                      (2, 2), (0, 0), (0, 0)]
             self.assertEqual(samples, [(lft / 16, rgt / 16) for lft, rgt in pairs])
             return
-        expected = [3, 4, 5, 10, 5, 6, 3, 0, 0] if chain else [2, 3, 4, 8, 4, 5, 2, 0, 0]
+        expected = [3, 4, 5, 10, 5, 6, 3, 0, 0] if trimmed else [2, 3, 4, 8, 4, 5, 2, 0, 0]
         self.assertEqual(samples, [(v / 16, (v if channels == 1 else -v) / 16)
                                    for v in expected])
 
@@ -308,6 +338,8 @@ class RoundTrip(unittest.TestCase):
             ("channels", "channel selection"), ("collision", "ambiguous original"),
             ("range", "exceeds source slot"), ("duration", "duration mismatch"),
             ("multiple", "multiple AAF audio compositions"),
+            ("disconnected", "disconnected timeline"), ("two_roots", "multiple AAF"),
+            ("nested_cycle", "cyclic AAF"), ("nested_sequence", "nested AAF"),
             ("chain_range", "exceeds source slot"), ("cycle", "cyclic AAF source"),
             ("fade", "clip fades"), ("rate", "mixed AAF edit rates"),
             ("fractional_start", "fractional"), ("fractional_trim", "fractional"),
