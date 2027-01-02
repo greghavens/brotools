@@ -2339,13 +2339,30 @@ fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
         }
         let inputs = b.doc.freezable_bus_inputs(2).unwrap();
         assert_eq!(inputs, [0, 1]);
+        // Each lane moves over the seek and the loop. Freezing the source
+        // must not move those decisions onto the print clock.
+        let tap = b.doc.tracks[0].routing.sends.last_mut().unwrap();
+        tap.gain_points = line(&[(0, 0.3), (16_250, 1.), (22_119, 0.1)]);
+        tap.trim_points = line(&[(0, 0.9), (21_034, 0.2)]);
+        tap.pan = Some(Pan {
+            left: 0.,
+            right: None,
+            center: -3.,
+        });
+        tap.pan_points = [(0, -1.), (16_000, 0.75), (21_000, -0.25)]
+            .map(|(frame, left)| brotools_engine::PanPoint {
+                frame,
+                left,
+                right: None,
+                step: false,
+            })
+            .into();
+        tap.mute_points = [(0, false), (21_417, true), (22_301, false)]
+            .map(|(frame, mute)| brotools_engine::MutePoint { frame, mute })
+            .into();
+        assert_eq!(b.doc.freezable_bus_inputs(2).as_deref(), Some(&inputs[..]));
         let before = b.doc.clone();
-        b.doc.tracks[0]
-            .routing
-            .sends
-            .last_mut()
-            .unwrap()
-            .gain_points = line(&[(0, 0.3), (6000, 1.)]);
+        b.doc.tracks[0].routing.sends[0].surround = Some(Box::default());
         assert_eq!(b.doc.freezable_bus_inputs(2), None);
         b.doc = before.clone();
         b.doc.tracks.push(Track::auxiliary("Other".into()));
