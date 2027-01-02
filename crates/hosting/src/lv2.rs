@@ -584,17 +584,26 @@ fn absolute(mut full: PathBuf, relative: &str) -> Result<Vec<u8>> {
 }
 
 fn declares(facts: &Facts, uri: &str, key: &str, path: &str) -> bool {
+    fn only<'a>(mut values: impl Iterator<Item = &'a Term>) -> Option<&'a Term> {
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    }
     let applies = core("appliesTo");
-    facts.all_of("http://lv2plug.in/ns/ext/presets#Preset").into_iter().any(|preset| {
-        let mut ids=facts.of(&preset,&applies);
-        if !matches!((ids.next(),ids.next()), (Some(Term::Name(n)),None) if &**n==uri)
-            || facts.of(&preset,"http://www.w3.org/2000/01/rdf-schema#seeAlso").next().is_some() {
+    let see = "http://www.w3.org/2000/01/rdf-schema#seeAlso";
+    let state = "http://lv2plug.in/ns/ext/state#state";
+    let presets = facts.all_of("http://lv2plug.in/ns/ext/presets#Preset");
+    presets.into_iter().any(|preset| {
+        if !matches!(only(facts.of(&preset, &applies)), Some(Term::Name(n)) if &**n == uri)
+            || facts.of(&preset, see).next().is_some()
+        {
             return false;
         }
-        let mut states=facts.of(&preset,"http://lv2plug.in/ns/ext/state#state");
-        let (Some(node @ Term::Blank(_)),None)=(states.next(),states.next()) else {return false;};
-        let mut values=facts.of(node,key);
-        matches!((values.next(),values.next()),(Some(Term::Text(name,Literal::LocalPath(doc))),None) if &**doc=="manifest.ttl" && &**name==path)
+        let Some(node @ Term::Blank(_)) = only(facts.of(&preset, state)) else {
+            return false;
+        };
+        let value = only(facts.of(node, key));
+        matches!(value, Some(Term::Text(name, Literal::LocalPath(doc)))
+            if &**doc == "manifest.ttl" && &**name == path)
     })
 }
 
@@ -627,6 +636,19 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
                 .is_none()
         );
     }
+    for unsupported in [
+        declaration.replace("<urn:test:unit>", "<urn:test:unit>, <urn:test:other>"),
+        declaration.replace("<urn:test:wave>", "<urn:test:wave> 1 ; <urn:test:wave>"),
+        declaration.replace("Media/tone.wav", "Media/../Media/tone.wav"),
+        format!(
+            "{declaration}\n<urn:test:bank> <http://www.w3.org/2000/01/rdf-schema#seeAlso> <other.ttl> ."
+        ),
+        format!("@base <http://example.org/> .\n{declaration}"),
+    ] {
+        fs::write(bank.join("manifest.ttl"), unsupported)?;
+        assert!(budget.capture_preset(&plugin, uri, key, &name)?.is_none());
+    }
+    fs::write(bank.join("manifest.ttl"), declaration)?;
     let saved = budget
         .capture_preset(&plugin, uri, key, &name)?
         .ok_or("missing sibling reference")?;
