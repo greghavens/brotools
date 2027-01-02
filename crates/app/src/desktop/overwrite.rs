@@ -435,7 +435,9 @@ pub(super) fn weave(
                 reserved,
                 &Default::default(),
             )?,
-            ..Default::default()
+            layout: None,
+            originals: Vec::new(),
+            used: Cell::new(false),
         };
         let rendered = &scratch.tracks[t].clips[0];
         if rendered
