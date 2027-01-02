@@ -814,7 +814,7 @@ impl crate::Player {
             && graph.late.get(track) == Some(&input_delay)
             && graph.waits.get(track) == Some(&pad.len())
             && input_delay.checked_add(pad.len()) == Some(graph.latency)
-            && node.entry.len() == 0
+            && node.entry.is_empty()
             && node.edges.is_empty()
             && node.exit.is_none()
             && node.saturation.is_none()
