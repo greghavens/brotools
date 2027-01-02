@@ -1672,9 +1672,12 @@ fn verify_hosted_pair(
         altered.compensate(false);
         assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
-        altered.tracks[counts.len()]
-            .inserts
-            .push(Insert::new("trim"));
+        let unused = altered
+            .tracks
+            .iter_mut()
+            .find(|strip| strip.inserts.is_empty())
+            .expect("the recording fixture leaves an unused strip");
+        unused.inserts.push(Insert::new("trim"));
         assert!(desk.studio.hosted_edit(&altered).is_none());
     }
     if count > 1 {
