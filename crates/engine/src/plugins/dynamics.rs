@@ -801,3 +801,76 @@ impl Process for Strip {
         active.filter(|s| s.1).map(|s| s.0.tail()).sum()
     }
 }
+
+#[test]
+fn strip_bus_detectors_keep_lfe_independent_and_follow_external_keys() {
+    use super::{Insert, Rack};
+    let process = |pairs: usize, hot: usize, source: f32, linked: bool, block: usize| {
+        let mut strip = Insert::new("strip");
+        strip.key = Some("Key".into());
+        strip.params = [
+            ("comp_on", 1.),
+            ("comp_threshold", -30.),
+            ("comp_ratio", 100.),
+            ("comp_attack", 0.01),
+            ("key_source", source),
+            ("all_linked", f32::from(u8::from(linked))),
+        ]
+        .map(|(k, v)| (k.into(), v))
+        .into();
+        let group = (0..pairs).collect::<Vec<_>>();
+        let mut racks = group
+            .iter()
+            .map(|&seat| {
+                let mut rack = Rack::build(std::slice::from_ref(&strip), 48000, &mut 0, 0).0;
+                rack.link(pairs - 1, seat);
+                rack.reset(0);
+                rack
+            })
+            .collect::<Vec<_>>();
+        let mut scratch = vec![[[0.; 2]; TILE]; pairs];
+        let mut input = vec![[[0.001; 2]; TILE]; pairs];
+        for f in &mut input[hot / 2] {
+            f[hot % 2] = 0.9;
+        }
+        let ext = [[[0.6; 2]; TILE]];
+        let mut out = input.clone();
+        let mut from = 0;
+        while from < TILE {
+            let take = block.min(TILE - from);
+            out.clone_from(&input);
+            Rack::run_group(
+                &mut racks,
+                &group,
+                (&mut out, take),
+                &mut scratch,
+                (&ext, &[]),
+                (from as u64, None),
+            );
+            from += take;
+        }
+        let end = (TILE - 1) % block;
+        (0..2 * pairs)
+            .map(|i| out[i / 2][end][i % 2] / input[i / 2][end][i % 2])
+            .collect::<Vec<_>>()
+    };
+    for pairs in [3, 4, 6] {
+        let hot = pairs * 2 - 1;
+        let same = process(pairs, hot, 1., true, TILE);
+        assert_eq!(same, process(pairs, hot, 1., true, 7));
+        let only_bass = process(pairs, 3, 1., true, TILE);
+        let center = process(pairs, 2, 1., false, TILE);
+        let local = process(pairs, hot, 1., false, TILE);
+        let external = process(pairs, hot, 2., false, TILE);
+        for i in 0..2 * pairs {
+            assert_eq!(same[i] < 0.1, i != 3);
+            if i != 3 {
+                assert!((same[i] - same[hot]).abs() < 1e-5);
+            }
+            assert_eq!(only_bass[i] < 0.1, i == 3);
+            assert_eq!(center[i] < 0.1, i == 2);
+            assert_eq!(local[i] < 0.1, i / 2 == hot / 2);
+            assert!(external[i] < 0.1);
+        }
+    }
+}
