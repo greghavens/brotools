@@ -126,12 +126,25 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
         sequence = track.segment
         sequence.components.append(f.create.Filler("sound", 3))
         event = clip(5 if issue == "range" else 1, 3)
-        if issue == "channels":
-            event["ChannelIDs"].value = [1]
+        selections = {
+            "channels": [1], "zero": [0], "third": [3], "reversed": [2, 1],
+            "duplicate": [1, 1], "inconsistent": [2], "mapped": [2],
+        }
+        if issue in selections:
+            event["ChannelIDs"].value = selections[issue]
+        if issue == "mapped":
+            slot.segment["ChannelIDs"].value = [1, 2]
+        if issue == "inconsistent":
+            slot.segment["ChannelIDs"].value = [1]
+        if issue == "separate":
+            event["MonoSourceSlotIDs"].value = [1, 2]
         if issue == "fade":
             event["FadeInLength"].value = 2
         sequence.components.append(event)
-        sequence.components.append(clip(0, 1))
+        last = clip(0, 1)
+        if issue == "mapped":
+            last["ChannelIDs"].value = [1]
+        sequence.components.append(last)
         sequence.components.append(f.create.Filler("sound", 2))
         sequence.length = 8 if issue == "duration" else 9
         picture = comp.create_picture_slot(24)
@@ -164,6 +177,8 @@ class RoundTrip(unittest.TestCase):
         for linked in (False, True):
             with self.subTest(linked=linked, riff=True), tempfile.TemporaryDirectory() as directory:
                 self.verify(Path(directory), linked, 2, 2, riff=True)
+            with self.subTest(linked=linked, mapped=True), tempfile.TemporaryDirectory() as directory:
+                self.verify(Path(directory), linked, 2, 2, mapped=True)
             for channels in (1, 2):
                 with self.subTest(linked=linked, channels=channels, floating=True):
                     with tempfile.TemporaryDirectory() as directory:
@@ -173,9 +188,10 @@ class RoundTrip(unittest.TestCase):
                         with tempfile.TemporaryDirectory() as directory:
                             self.verify(Path(directory), linked, channels, width)
 
-    def verify(self, root, linked, channels, width, riff=False):
+    def verify(self, root, linked, channels, width, riff=False, mapped=False):
         chain = channels == 2 and width == 3
-        media, source = fixture(root, linked, channels, width, "chain" if chain else None, riff)
+        issue = "chain" if chain else "mapped" if mapped else None
+        media, source = fixture(root, linked, channels, width, issue, riff)
         original = source.read_bytes()
         audio = media.read_bytes()
         dest = root / "portable"
@@ -198,7 +214,7 @@ class RoundTrip(unittest.TestCase):
         if chain:
             self.assertEqual(report["composition"], "Test")
             self.assertIn("Omitted non-audio composition Rushes", report["warnings"])
-        if channels == 1:
+        if channels == 1 or mapped:
             self.assertIn("Chœur (physical track 2)", str(report["warnings"]))
             self.assertIn("split stereo", str(report["warnings"]))
         self.assertEqual([t["name"] for t in doc["tracks"]], ["Chœur", "Double"])
@@ -210,12 +226,20 @@ class RoundTrip(unittest.TestCase):
         data = output.read_bytes()
         offset = data.index(b"data") + 8
         samples = list(struct.iter_unpack("<ff", data[offset:]))
+        if mapped:
+            # First track selects right then left. The second remains stereo.
+            pairs = [(2, -2), (3, -3), (4, -4), (2, -8), (-4, -4), (-5, -5),
+                     (2, 2), (0, 0), (0, 0)]
+            self.assertEqual(samples, [(lft / 16, rgt / 16) for lft, rgt in pairs])
+            return
         expected = [3, 4, 5, 10, 5, 6, 3, 0, 0] if chain else [2, 3, 4, 8, 4, 5, 2, 0, 0]
         self.assertEqual(samples, [(v / 16, (v if channels == 1 else -v) / 16)
                                    for v in expected])
 
     def test_invalid_edits_and_media(self):
+        invalid_maps = ("zero", "third", "reversed", "duplicate", "inconsistent", "separate")
         for issue, message in [
+            *((issue, "channel selection") for issue in invalid_maps),
             ("align", "descriptor"), ("byte_rate", "descriptor"),
             ("channels", "channel selection"), ("collision", "ambiguous original"),
             ("range", "exceeds source slot"), ("duration", "duration mismatch"),
@@ -226,7 +250,8 @@ class RoundTrip(unittest.TestCase):
         ]:
             with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                media, source = fixture(root, True, issue=issue)
+                channels = 2 if issue in invalid_maps else 1
+                media, source = fixture(root, True, channels=channels, issue=issue)
                 if issue == "missing":
                     media.unlink()
                 if issue == "truncated":
