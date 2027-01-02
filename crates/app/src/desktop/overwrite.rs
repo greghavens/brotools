@@ -302,20 +302,28 @@ pub(super) fn under(doc: &Session, tracks: &BTreeSet<usize>, at: u64) -> BTreeMa
                     || (!top.props.lock.time
                         && top.props.channel.is_none()
                         && top.props.notes.is_none()
-                        && doc.linked([t]).len() == 1
+                        && doc.linked([t]).is_subset(tracks)
                         && doc.tracks[t].frozen.is_none()
                         && doc.tracks[t].props.elastic == Some(w.how))
             });
         plain.then(|| top.clone())
     };
-    let place = |c: &Clip| (c.start, c.frames, c.offset);
+    let place = |c: &Clip| (c.start, c.frames, c.offset, c.props.layer);
     let mut found = BTreeMap::new();
     for &t in tracks {
         let sides = doc.linked([t]).into_iter().map(one);
         let Some(sides) = sides.collect::<Option<Vec<_>>>() else {
             continue;
         };
-        if let Some(own) = one(t).filter(|own| sides.iter().all(|s| place(s) == place(own))) {
+        if let Some(own) = one(t).filter(|own| {
+            sides.iter().all(|s| {
+                place(s) == place(own)
+                    && (own.stretched().is_none() && s.stretched().is_none()
+                        || (own.right.is_none()
+                            && s.right.is_none()
+                            && own.stretched() == s.stretched()))
+            })
+        }) {
             found.insert(t, own);
         }
     }
@@ -404,10 +412,80 @@ impl Sides {
 fn widest(a: Depth, b: Depth) -> Depth {
     if a.bytes() < b.bytes() { b } else { a }
 }
+/// Own all scratch files until every side of a live punch has been woven.
+pub(super) struct Prints {
+    session: Session,
+    prepared: BTreeSet<usize>,
+    scratch: Vec<Made>,
+}
+
+impl Prints {
+    pub(super) fn new(session: Session) -> Self {
+        Self {
+            session,
+            prepared: BTreeSet::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    fn get(
+        &mut self,
+        track: usize,
+        old: &Clip,
+        project: &Path,
+        reserved: &Reserved,
+    ) -> Result<&Clip> {
+        if !self.prepared.contains(&track) {
+            let peers = self.session.linked([track]);
+            // Isolate the exact top clips selected before the recording ended.
+            // Both inputs must reach the very same Elastic Audio analysis.
+            for &i in &peers {
+                let lane = &mut self.session.tracks[i];
+                let chosen = lane
+                    .clips
+                    .iter()
+                    .filter(|c| c.start <= old.start && old.start < end(c))
+                    .enumerate()
+                    .max_by_key(|(n, c)| (c.props.layer, *n))
+                    .map(|(_, c)| c.clone())
+                    .ok_or("missing stretch partner")?;
+                lane.clips = vec![chosen];
+                lane.props.real_time = false;
+            }
+            self.scratch.push(Made {
+                files: self.session.process_clips(
+                    project,
+                    &mut Default::default(),
+                    &[(track, 0)],
+                    reserved,
+                    &Default::default(),
+                )?,
+                layout: None,
+                originals: Vec::new(),
+                used: Cell::new(false),
+            });
+            self.prepared.extend(peers);
+        }
+        let rendered = &self.session.tracks[track].clips[0];
+        if rendered.props.warp.as_ref().is_none_or(|w| {
+            w.live.is_some()
+                || w.media != old.media
+                || w.sha256 != old.sha256
+                || w.right != old.right
+        }) || rendered.media == old.media
+            || (rendered.start, rendered.offset, rendered.frames)
+                != (old.start, old.offset, old.frames)
+        {
+            return Err("the stretch could not be printed in place".into());
+        }
+        Ok(rendered)
+    }
+}
+
 /// Writes the recording of `old` with what `new` plays of the take in its
 /// place, and returns `old` playing that. It reaches as far as the take does.
 pub(super) fn weave(
-    session: Option<&Session>,
+    session: Option<&mut Prints>,
     old: &Clip,
     new: &Clip,
     take: &TrackTake,
@@ -423,34 +501,9 @@ pub(super) fn weave(
         .as_ref()
         .is_some_and(|warp| warp.live.is_some())
     {
-        let mut scratch = session.ok_or("missing stretch session")?.clone();
-        let t = take.track;
-        scratch.tracks[t].clips = vec![old.clone()];
-        scratch.tracks[t].props.real_time = false;
-        let _temporary = Made {
-            files: scratch.process_clips(
-                project,
-                &mut Default::default(),
-                &[(t, 0)],
-                reserved,
-                &Default::default(),
-            )?,
-            layout: None,
-            originals: Vec::new(),
-            used: Cell::new(false),
-        };
-        let rendered = &scratch.tracks[t].clips[0];
-        if rendered
-            .props
-            .warp
-            .as_ref()
-            .is_none_or(|warp| warp.live.is_some())
-            || rendered.media == old.media
-            || (rendered.start, rendered.offset, rendered.frames)
-                != (old.start, old.offset, old.frames)
-        {
-            return Err("the stretch could not be printed in place".into());
-        }
+        let rendered = session
+            .ok_or("missing stretch session")?
+            .get(take.track, old, project, reserved)?;
         let (clip, mut made) = weave(None, rendered, new, take, project, reserved)?;
         // This recording uses output time. Other clips retain their source map.
         made.layout = None;
