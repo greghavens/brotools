@@ -904,7 +904,7 @@ impl Studio {
             };
             job.handles = Handles::Frames(0);
             Destination::Replace(t, c, target.range.start, target.range.end)
-        } else if cfg!(target_os = "linux")
+        } else if brotools_engine::PRINT_SET_EXCHANGE
             && own.playlist
             && own.has_whole()
             && !preview
