@@ -51,7 +51,7 @@ impl Extension {
         }
         let title = data["title"]
             .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= 80 && !s.chars().any(char::is_control))
+            .filter(|s| !s.trim().is_empty() && s.len() <= 32 && !s.chars().any(char::is_control))
             .ok_or(invalid)?;
         let rows = data["blocks"]
             .as_array()
@@ -65,7 +65,11 @@ impl Extension {
                 _ => {
                     let obj = row.as_object().filter(|o| o.len() == 1).ok_or(invalid)?;
                     let (key, value) = obj.iter().next().ok_or(invalid)?;
-                    let text = value.as_str().ok_or(invalid)?.to_owned();
+                    let text = value
+                        .as_str()
+                        .filter(|s| s.len() <= 2048)
+                        .ok_or("Each text or location filter must fit in 2048 bytes")?
+                        .to_owned();
                     match key.as_str() {
                         "text" => Block::Text(text),
                         "locations" => Block::Locations(text),
@@ -80,7 +84,8 @@ impl Extension {
         })
     }
     fn show(&self, studio: &mut Studio, ui: &mut egui::Ui) {
-        ui.heading(&self.title);
+        ui.add(egui::Label::new(egui::RichText::new(&self.title).heading()).truncate())
+            .on_hover_text(&self.title);
         let Some(doc) = &studio.doc else {
             ui.weak("Open a session");
             return;
@@ -340,6 +345,12 @@ mod tests {
     fn floating_notes_and_clips_share_the_session() -> Result<()> {
         let mut w = super::super::tools::tests::Window::new()?;
         w.studio.show.clips = true;
+        w.studio.doc.as_mut().unwrap().locations = vec![brotools_engine::Location {
+            number: 1,
+            name: "Cue".into(),
+            start: 3,
+            ..Default::default()
+        }];
         let before = w.studio.doc.clone();
         let ctx = egui::Context::default();
         let frame = |studio: &mut Studio, events| {
@@ -399,11 +410,13 @@ mod tests {
         std::fs::write(file.path(),br#"{"version":1,"title":"Session cues","blocks":["session","notes",{"locations":""},{"text":"Choose a cue"}]}"#)?;
         picker::FOLDER.set(Some(Some(file.path().into())));
         w.studio.panels.load = true;
-        frame(&mut w.studio, vec![]);
+        let _ = frame(&mut w.studio, vec![]);
         assert_eq!(w.studio.panels.active, Tab::Custom);
         gesture(&mut w.studio, "Notes", None)?;
         gesture(&mut w.studio, "Session cues", None)?;
         assert_eq!(w.studio.panels.active, Tab::Custom);
+        gesture(&mut w.studio, "1 · Cue", None)?;
+        assert_eq!(w.studio.cursor, 3);
         assert_eq!(w.studio.doc, before);
         Ok(())
     }
@@ -418,9 +431,11 @@ mod tests {
         panels.install(Extension::parse(data)?);
         panels.detach(Tab::Custom);
         assert_eq!(panels.active, Tab::Clips);
-        panels.install(Extension::parse(data)?);
+        panels.install(Extension::parse(
+            br#"{"version":1,"title":"Details","blocks":["session"]}"#,
+        )?);
         assert_eq!(panels.order.len(), 3);
-        assert_eq!(panels.title(panels.active), "Takes");
+        assert_eq!(panels.title(panels.active), "Details");
         assert!(!panels.floating[2]);
         Ok(())
     }
