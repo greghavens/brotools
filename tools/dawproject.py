@@ -724,8 +724,45 @@ def split_sides(tracks):
     return out
 
 
+def join_panned_tracks(tracks, requested):
+    """Only join user-selected adjacent mono pairs with identical shared controls."""
+    pending = set(requested)
+    require(len(pending) == len(requested), "duplicate panner selection")
+    names, out = set(), []
+    items = iter(tracks)
+    for left in items:
+        name = left["name"]
+        if not name.endswith(" L") or name[:-2] not in pending:
+            unique(name, names)
+            out.append(left)
+            continue
+        base = name[:-2]
+        unique(base, names)
+        pending.remove(base)
+        right = next(items, None)
+        require(right and right["name"] == base + " R" and "pan" in left and "pan" in right,
+                "expected adjacent L and R mono panners")
+        separate = {"name", "pan", "pan_points", "clips"}
+        shared = [{k: v for k, v in t.items() if k not in separate} for t in (left, right)]
+        require(shared[0] == shared[1], "different volume or mute on panner sides")
+        clips = []
+        for a, b in zip(left["clips"], right["clips"], strict=True):
+            require(all(a[k] == b[k] for k in ("start", "offset", "frames", "gain")),
+                    "different edits on panner sides")
+            clips.append(dict(a, right=dict(media=b["media"], sha256=b["sha256"])))
+        points = []
+        for a, b in zip(left.get("pan_points", []), right.get("pan_points", []), strict=True):
+            require(a["frame"] == b["frame"] and a.get("step", False) == b.get("step", False),
+                    "different pan automation timing or interpolation")
+            points.append(dict(a, right=b["left"]))
+        pan = dict(left["pan"], right=right["pan"]["left"])
+        out.append(dict(left, name=base, clips=clips, pan=pan, pan_points=points))
+    require(not pending, "missing selected panner pair")
+    return out
+
+
 def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False,
-           split_balance=False, native_ids=False):
+           split_balance=False, native_ids=False, join_panners=()):
     """Only create a new directory. Never extract archive paths directly."""
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
@@ -813,7 +850,9 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
                 devices = (archive, entries, [3 << 20], app["name"] == "Bro Tools", native_ids) if vst3 else None
                 for item, track, lane in zip(tracks, structure, lanes):
                     if len(track):
-                        item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan, split_balance))
+                        item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan or bool(join_panners), split_balance))
+                if join_panners:
+                    tracks = doc["tracks"] = join_panned_tracks(tracks, join_panners)
                 if split_balance:
                     doc["tracks"] = split_sides(tracks)
                 project.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
@@ -845,6 +884,8 @@ if __name__ == "__main__":
                           help="restore instance numbers only from your own unmodified VST3 export")
     timeline.add_argument("--split-balance", action="store_true",
                           help="convert stereo Pan curves into separate left and right gain lanes")
+    timeline.add_argument("--join-panners", action="append", metavar="NAME", default=[],
+                          help="join adjacent NAME L and NAME R mono panners into NAME (repeatable)")
     timeline.add_argument("--join-notes", action="store_true",
                           help="combine disjoint note clips per track, discarding clip boundaries")
     edits = commands.add_parser("export", help="write plain native WAV edits to DAWproject")
@@ -865,7 +906,8 @@ if __name__ == "__main__":
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
-                               getattr(args, "mono_pan", False), getattr(args, "split_balance", False), getattr(args, "native_ids", False)):
+                               getattr(args, "mono_pan", False), getattr(args, "split_balance", False), getattr(args, "native_ids", False),
+                               getattr(args, "join_panners", ())):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
