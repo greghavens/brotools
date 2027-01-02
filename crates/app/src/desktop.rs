@@ -3095,7 +3095,10 @@ impl Studio {
         self.scroll = sight.scroll;
         let start = self.scrolling.origin(&sight);
         let strip = f32::from(u8::from(self.dynamic.on)) * tracks::RULER;
-        let movies = if doc.video.is_some() { video::HIGH } else { 0. };
+        let movies = doc
+            .video
+            .as_ref()
+            .map_or(0., |v| video::HIGH * (1 + v.others.len()).min(3) as f32);
         let (r, response) = ui.allocate_exact_size(
             vec2(width + head, self.show.rulers() + strip + movies),
             egui::Sense::click_and_drag(),
