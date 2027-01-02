@@ -186,7 +186,7 @@ def separate_panners(work, tracks, sources, rate):
 
 
 def device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state,
-                   bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation):
+                   bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation, bro_warmth):
     """Treat a preset and an intentionally unset device as separate choices."""
     require(not (bro_trim_gain or bro_trim_switches) or bro_trim, "Bro Trim automation requires --bro-trim")
     require(not bro_width_automation or bro_width, "Bro Width automation requires --bro-width")
@@ -194,7 +194,7 @@ def device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state,
              ("clap", True, clap_state), ("clap", False, clap_defaults),
              ("trim", False, bro_trim), ("trim", "gain", bro_trim_gain),
              ("trim", "switches", bro_trim_switches), ("width", False, bro_width),
-             ("width", "automation", bro_width_automation))
+             ("width", "automation", bro_width_automation), ("warmth", False, bro_warmth))
     return {(fmt, state) for fmt, state, allowed in modes if allowed}
 
 
@@ -242,7 +242,8 @@ def import_balance(track):
 
 def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defaults=False,
            balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False,
-           bro_trim_gain=False, bro_trim_switches=False, bro_width=False, bro_width_automation=False):
+           bro_trim_gain=False, bro_trim_switches=False, bro_width=False, bro_width_automation=False,
+           bro_warmth=False):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
         result = dict(pairs)
@@ -268,7 +269,7 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defa
     tracks = []
     extra = {"midi", "gain_points", "mute_points"}
     formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state,
-                             bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation)
+                             bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation, bro_warmth)
     if formats or balance_lane:
         extra.add("inserts")
     if mono_pan or split_panners:
@@ -378,6 +379,18 @@ WIDTH_CONTROLS = (
     ("level", "decibel", -60, 12, 0),
     ("pan", "percent", -100, 100, 0),
 )
+
+
+# Stable parameter IDs and native dimensionless scales for our own inserts.
+WARMTH = dict(deviceID="warmth", deviceName="Bro Warmth", deviceRole="audioFX", deviceVendor="Bro Tools")
+WARMTH_CONTROLS = (
+    ("drive", "linear", -6, 6, 0),
+    ("tone", "linear", -6, 6, 0),
+)
+STEREO_PROFILES = {
+    "width": (WIDTH, WIDTH_CONTROLS),
+    "warmth": (WARMTH, WARMTH_CONTROLS),
+}
 
 
 # Real controls below all have a linear native scale. Keep their point values
@@ -541,7 +554,13 @@ def read_trim(device, track, slot, formats, device_targets):
     return insert
 
 
-def width_number(name, value):
+def require_stereo_profile(plugin, formats, notes):
+    device, _ = STEREO_PROFILES[plugin]
+    require((plugin, False) in formats and not notes,
+            f"{device['deviceName']} needs --bro-{plugin} and stereo audio")
+
+
+def stereo_number(name, value):
     if name == "mode":
         require(value in (0, 1, 2), "invalid Bro Width mode")
         return str(int(value))
@@ -549,57 +568,60 @@ def width_number(name, value):
     return format(number.scaleb(-3 if name == "delay" else 0).normalize(), "f")
 
 
-def width_fields():
-    for index, (name, unit, low, high, default) in enumerate(WIDTH_CONTROLS):
-        attrs = dict(parameterID=str(index), name=name, min=width_number(name, low), max=width_number(name, high))
+def stereo_fields(controls):
+    for index, (name, unit, low, high, default) in enumerate(controls):
+        attrs = dict(parameterID=str(index), name=name, min=stereo_number(name, low), max=stereo_number(name, high))
         if unit:
             attrs["unit"] = unit
         yield "RealParameter" if unit else "IntegerParameter", attrs, low, high, default
 
 
-def write_width(devices, insert, targets):
+def write_stereo_device(devices, insert, targets):
+    identity, settings = STEREO_PROFILES[insert["plugin"]]
     params = insert.get("params", {})
     require(not insert.keys() - {"plugin", "params", "bypass", "moves"}
             and type(insert.get("bypass", False)) is bool
-            and isinstance(params, dict) and not params.keys() - {p[0] for p in WIDTH_CONTROLS},
-            "unsupported Bro Width settings")
-    device = ET.SubElement(devices, "BuiltinDevice", **WIDTH)
+            and isinstance(params, dict) and not params.keys() - {p[0] for p in settings},
+            "unsupported stereo insert settings")
+    device = ET.SubElement(devices, "BuiltinDevice", **identity)
     controls = ET.SubElement(device, "Parameters")
-    for tag, attrs, low, high, default in width_fields():
+    for tag, attrs, low, high, default in stereo_fields(settings):
         name = attrs["name"]
         value = params.get(name, default)
         require(type(value) in (int, float) and low <= value <= high
-                and (value == 0 or abs(value) >= 1e-45), "invalid Bro Width setting")
+                and (value == 0 or abs(value) >= 1e-45), "invalid stereo insert setting")
         if name in targets:
             attrs["id"] = targets[name]
-        ET.SubElement(controls, tag, value=width_number(name, value), **attrs)
+        ET.SubElement(controls, tag, value=stereo_number(name, value), **attrs)
     ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
 
 
-def read_width(device, track, slot, formats, device_targets):
-    require(node(device, "BuiltinDevice", " ".join(WIDTH)) == WIDTH, "unknown Bro Width device")
+def read_stereo_device(device, track, slot, formats, device_targets):
+    plugin = device.get("deviceID")
+    identity, settings = STEREO_PROFILES[plugin]
+    require(node(device, "BuiltinDevice", " ".join(identity)) == identity, "unknown stereo insert")
     controls, enabled = device
     node(controls, "Parameters")
     params = {}
-    insert = dict(plugin="width")
-    for child, (tag, attrs, low, high, default) in zip(controls, width_fields(), strict=True):
+    insert = dict(plugin=plugin)
+    for child, (tag, attrs, low, high, default) in zip(controls, stereo_fields(settings), strict=True):
         if "id" in child.attrib:
             name = attrs["name"]
-            target = device_ref("width", track, slot, name, formats)
+            target = device_ref(plugin, track, slot, name, formats)
             attrs["id"] = target
             device_targets[target] = (insert, name)
         fields = node(child, tag, " ".join(attrs) + " value").copy()
         text = fields.pop("value")
         require(not len(child) and fields == attrs and re.fullmatch(r"-?[0-9]{1,3}(?:\.[0-9]{1,66})?", text),
-                "unsupported Bro Width parameter")
+                "unsupported stereo insert parameter")
         name = attrs["name"]
         value = float(Decimal(text).scaleb(3 if name == "delay" else 0))
         require(low <= value <= high and (value == 0 or abs(value) >= 1e-45)
-                and width_number(name, value) == text, "cannot preserve Bro Width setting")
+                and stereo_number(name, value) == text, "cannot preserve stereo insert setting")
         if value != default:
             params[name] = value
     active = boolean(node(enabled, "Enabled", "value")["value"])
-    require(not len(enabled), "expected a plain Bro Width switch")
+    require(not len(enabled), "expected a plain stereo insert switch")
     if params:
         insert["params"] = params
     if not active:
@@ -623,10 +645,10 @@ def write_devices(channel, inserts, ref, archive, remaining, notes, formats, lan
     require(isinstance(inserts, list) and 1 <= len(inserts) <= 10, "expected one to ten devices")
     devices = ET.SubElement(channel, "Devices")
     for i, insert in enumerate(inserts):
-        if isinstance(insert, dict) and insert.get("plugin") in ("trim", "width"):
-            plugin = insert["plugin"]
-            if plugin == "width":
-                require(("width", False) in formats and not notes, "Bro Width needs --bro-width and stereo audio")
+        plugin = insert.get("plugin") if isinstance(insert, dict) else None
+        if plugin == "trim" or plugin in STEREO_PROFILES:
+            if plugin in STEREO_PROFILES:
+                require_stereo_profile(plugin, formats, notes)
                 channel.set("audioChannels", "2")
             else:
                 require(("trim", False) in formats and not (notes and i == 0),
@@ -639,7 +661,7 @@ def write_devices(channel, inserts, ref, archive, remaining, notes, formats, lan
                     target = device_ref(plugin, f"t{ref}", i + 1, name, formats)
                     write_device_lane(lane, rate, target, (plugin, name), curve)
                     targets[name] = target
-            writer = write_width if plugin == "width" else write_trim
+            writer = write_trim if plugin == "trim" else write_stereo_device
             writer(devices, insert, targets)
             continue
         require(isinstance(insert, dict) and insert.keys() - {"bypass"} == {"plugin", "foreign"}
@@ -819,9 +841,9 @@ def read_devices(devices, archive, entries, remaining, instances, formats, notes
     require(1 <= len(devices) <= 10, "expected one to ten devices")
     inserts = []
     for device in devices:
-        if device.tag == "BuiltinDevice" and device.get("deviceID") == "width":
-            require(("width", False) in formats and not notes, "Bro Width needs --bro-width and stereo audio")
-            inserts.append(read_width(device, track_id, len(inserts) + 1, formats, device_targets))
+        if device.tag == "BuiltinDevice" and device.get("deviceID") in STEREO_PROFILES:
+            require_stereo_profile(device.get("deviceID"), formats, notes)
+            inserts.append(read_stereo_device(device, track_id, len(inserts) + 1, formats, device_targets))
             continue
         if device.tag == "BuiltinDevice":
             require(("trim", False) in formats and not (notes and not inserts),
@@ -888,15 +910,15 @@ def read_devices(devices, archive, entries, remaining, instances, formats, notes
 
 def read_controls(track, lane, rate, devices=None, mono_pan=False, split_balance=False):
     channel, = track
-    has_width = channel.find("Devices/BuiltinDevice[@deviceID='width']") is not None
-    fields = node(channel, "Channel", "audioChannels" if mono_pan or split_balance or has_width else "")
+    needs_stereo = any(d.get("deviceID") in STEREO_PROFILES for d in channel.findall("Devices/BuiltinDevice"))
+    fields = node(channel, "Channel", "audioChannels" if mono_pan or split_balance or needs_stereo else "")
     width = fields.get("audioChannels")
     mono = width == "1" and mono_pan
     stereo = (split_balance and track.get("contentType") == "audio"
               and all(c[0].get("channels") == "2" for c in lane[0]))
-    if has_width:
+    if needs_stereo:
         require(width == "2" and track.get("contentType") == "audio"
-                and all(c[0].get("channels") == "2" for c in lane[0]), "Bro Width requires stereo recordings")
+                and all(c[0].get("channels") == "2" for c in lane[0]), "expected stereo recordings for this insert")
     else:
         require(width is None or mono or (width == "2" and stereo), "unsupported channel width")
     if mono:
@@ -1367,7 +1389,8 @@ def join_panned_tracks(tracks, requested):
 def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False,
            split_balance=False, native_ids=False, join_panners=(), sample_balance=False, print_balance=False,
            clap_defaults=False, balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False,
-           bro_trim_gain=False, bro_trim_switches=False, bro_width=False, bro_width_automation=False):
+           bro_trim_gain=False, bro_trim_switches=False, bro_width=False, bro_width_automation=False,
+           bro_warmth=False):
     """Only create a new directory. Never extract archive paths directly."""
     split_balance = split_balance or sample_balance
     require(sum((split_balance, print_balance, balance_lane)) <= 1,
@@ -1388,9 +1411,10 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
         application, structure, arrangement = root
         app = node(application, "Application", "name version")
         formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state,
-                                 bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation)
-        require(not (bro_trim or clap_state or bro_width) or (timeline and app == {"name": "Bro Tools", "version": "1"}),
-                "use --bro-trim, --bro-width and --clap-state only with this helper's own exports")
+                                 bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation, bro_warmth)
+        own = timeline and app == {"name": "Bro Tools", "version": "1"}
+        require(not (bro_trim or clap_state or bro_width or bro_warmth) or own,
+                "use built-in inserts and --clap-state only with this helper's own exports")
         require(not native_ids or ((vst3 or vst3_defaults or clap_defaults or clap_state)
                                    and timeline and app["name"] == "Bro Tools"),
                 "native instance IDs require a trusted device option and your own Bro Tools export")
@@ -1519,6 +1543,8 @@ if __name__ == "__main__":
     edits.add_argument("session", type=Path)
     edits.add_argument("project", type=Path)
     for command in (timeline, edits):
+        command.add_argument("--bro-warmth", action="store_true",
+                             help="transfer static Bro Warmth settings only between this helper's stereo projects")
         command.add_argument("--bro-width", action="store_true",
                              help="transfer static Bro Width settings only between this helper's stereo projects")
         command.add_argument("--bro-width-automation", action="store_true",
@@ -1546,7 +1572,8 @@ if __name__ == "__main__":
         elif args.action == "export":
             export(args.session, args.project, args.vst3, args.mono_pan, args.split_panners,
                    args.clap_defaults, args.balance_lane, args.vst3_defaults, args.bro_trim, args.clap_state,
-                   args.bro_trim_gain, args.bro_trim_switches, args.bro_width, args.bro_width_automation)
+                   args.bro_trim_gain, args.bro_trim_switches, args.bro_width, args.bro_width_automation,
+                   args.bro_warmth)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
@@ -1556,7 +1583,7 @@ if __name__ == "__main__":
                                getattr(args, "vst3_defaults", False), getattr(args, "bro_trim", False),
                                getattr(args, "clap_state", False), getattr(args, "bro_trim_gain", False),
                                getattr(args, "bro_trim_switches", False), getattr(args, "bro_width", False),
-                               getattr(args, "bro_width_automation", False)):
+                               getattr(args, "bro_width_automation", False), getattr(args, "bro_warmth", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
