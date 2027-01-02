@@ -111,6 +111,7 @@ impl Punches {
 pub(super) struct Tape {
     pub mode: Mode,
     pub follow_destructive: bool,
+    pub retire_destructive: bool,
     /// The next Play records.
     pub ready: bool,
     pub live: Option<Live>,
@@ -1340,6 +1341,7 @@ impl Studio {
             let early = (take.empty() || cancelled).then(|| take.trouble());
             let clock = self.playback.as_ref().and_then(|p| p.clock());
             let late = clock.is_some_and(|c| c.before() < 0);
+            let retire = doc.is_some() && self.tape.retire_destructive;
             live.written = Some(thread::spawn(move || {
                 let Reel::Audio(take) = take else {
                     return (
@@ -1352,7 +1354,7 @@ impl Studio {
                     let left = take.cancel().into_iter().map(|e| (0, e));
                     return ((vec![], left.collect()), None, Default::default());
                 }
-                let done = take.finish_without(&idle);
+                let done = take.finish_captures(&idle, retire);
                 let place = |take: TrackTake| {
                     let clips = clips(&take, &project).map_err(|e| e.to_string());
                     (take, clips)
@@ -1365,7 +1367,16 @@ impl Studio {
                         let why = "the take began too late, so the old file stays as it was";
                         return Some((take.track, (old.clone(), Err(why.into()))));
                     }
-                    let one = overwrite::weave(old, new, take, &project, &reserved);
+                    let mut one = overwrite::weave(old, new, take, &project, &reserved);
+                    if let Ok((_, made)) = &mut one
+                        && new.offset == 0
+                        && new.frames == take.kept
+                        && clips.as_ref().is_ok_and(|c| c.len() == 1)
+                        && let Some(files) = done.originals.get(&take.track)
+                        && files.len() == new.files().count()
+                    {
+                        made.originals.clone_from(files);
+                    }
                     Some((take.track, (old.clone(), one.map_err(|e| e.to_string()))))
                 };
                 let woven = takes.iter().filter_map(weave).collect();
@@ -1578,6 +1589,12 @@ impl Studio {
                         for (track, (_, clip)) in live.iter().flat_map(|l| &l.woven) {
                             if let Ok((_, made)) = clip {
                                 made.used.set(inside.contains(track));
+                                if made.used.get() && !made.originals.is_empty() {
+                                    let left = made.retire();
+                                    if !left.is_empty() {
+                                        notes.push(left);
+                                    }
+                                }
                             }
                         }
                     }
