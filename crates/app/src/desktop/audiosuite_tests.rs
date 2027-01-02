@@ -268,6 +268,57 @@ fn peak_and_rms_search_leaves_the_session_alone() -> Result<()> {
     Ok(())
 }
 #[test]
+fn time_shift_trim_uses_the_clicked_edge_and_preserves_the_other_end() -> Result<()> {
+    use tools::Zone::{TrimEnd, TrimStart};
+    for (edge, to, at, length) in [
+        (TrimStart, 15000, 15000, 15000),
+        (TrimEnd, 25000, 20000, 5000),
+    ] {
+        let mut rig = Rig::new("trim");
+        rig.studio.tool = tools::Tool::Trim;
+        rig.studio.warps.tce = true;
+        rig.studio.preferences.usual.tce_shift = true;
+        rig.studio.preferences.usual.tce_mode = brotools_engine::Elastic::Varispeed;
+        rig.studio.doc.as_mut().unwrap().tracks[0].clips[1].muted = true;
+        rig.select(100..900);
+        let before = rig.studio.doc.clone();
+        rig.studio.run(Action::Edge(0, 1, edge, to))?;
+        rig.wait();
+        assert_eq!(
+            rig.spans(),
+            [(0, 0, 10000), (at, 0, length)],
+            "{}",
+            rig.studio.status
+        );
+        let clip = &rig.studio.doc.as_ref().unwrap().tracks[0].clips[1];
+        assert!(clip.muted);
+        let file = rig.dir.path().join(&clip.media);
+        let mut wav = hound::WavReader::open(file)?;
+        let signal = wav
+            .samples::<f32>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let cycles = signal
+            .windows(2)
+            .filter(|p| p[0] <= 0. && p[1] > 0.)
+            .count();
+        assert!(cycles.abs_diff(80) <= 1, "{cycles}");
+        rig.studio.action(Action::Undo(false));
+        assert_eq!(rig.studio.doc, before);
+    }
+    let mut rig = Rig::new("trim");
+    let before = rig.studio.doc.clone();
+    rig.studio.time_trim(0, 1, true, 9000)?;
+    rig.wait();
+    assert_eq!(rig.studio.doc, before);
+    assert_eq!(rig.files(), ["Voice.wav"]);
+    assert!(
+        rig.studio.status.contains("Leave space"),
+        "{}",
+        rig.studio.status
+    );
+    Ok(())
+}
+#[test]
 fn offline_placement_is_undoable() -> Result<()> {
     use brotools_engine::audiosuite::Command;
     use brotools_engine::audiosuite::TimeFit;
