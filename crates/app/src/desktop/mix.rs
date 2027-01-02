@@ -959,24 +959,35 @@ impl Studio {
         }
         Ok(())
     }
+    fn fill_insert(&mut self, track: usize, slot: usize, change: plugins::Change) -> Result<()> {
+        if self.change_chain(track, change)? {
+            self.show_bank(true, slot);
+        }
+        Ok(())
+    }
     pub(super) fn rewire(&mut self, wire: Wire) -> Result<()> {
         self.commit_pending_mix();
-        let before = self.doc.clone().ok_or("open a session")?;
+        let before = self.doc.as_ref().ok_or("open a session")?;
         let mut next = before.clone();
         let usual = self.preferences.usual;
         // The slot that is filled, which is the next free one.
         let filled = match &wire {
-            Wire::Insert(i, _) | Wire::Found(i, _) => Some((true, next.tracks[*i].inserts.len())),
             Wire::Send(i, _) | Wire::Bus(i) | Wire::NewAux(i, None, _) => {
-                Some((false, next.tracks[*i].routing.sends.len()))
+                Some(next.tracks[*i].routing.sends.len())
             }
             _ => None,
         };
         match wire {
             Wire::Insert(i, id) => {
-                next.tracks[i].inserts.push(self.rack.shelf.fresh(id));
+                return self.fill_insert(i, next.tracks[i].inserts.len(), plugins::Change::Add(id));
             }
-            Wire::Found(i, new) => next.tracks[i].inserts.push(*new),
+            Wire::Found(i, new) => {
+                return self.fill_insert(
+                    i,
+                    next.tracks[i].inserts.len(),
+                    plugins::Change::Found(None, new),
+                );
+            }
             Wire::Output(i, bus) => next.tracks[i].routing.output = bus,
             Wire::Path(i, path) => next.set_master_path(i, path)?,
             Wire::Send(i, bus) => {
@@ -1035,24 +1046,28 @@ impl Studio {
                 next.tracks[i].remove_send(n);
             }
         }
+        let before = before.clone();
         self.refresh(next, self.path.clone(), self.pool.clone())?;
         self.history.record(before);
-        if let Some((insert, slot)) = filled {
-            // It may be in a bank that is closed, and would seem to be lost.
-            let (edit, mix) = (&mut self.show, &mut self.mixer_show);
-            let open = match (self.view, insert, slot < BANK) {
-                (View::Edit, true, true) => &mut edit.inserts,
-                (View::Edit, true, false) => &mut edit.more_inserts,
-                (View::Edit, false, true) => &mut edit.sends,
-                (View::Edit, false, false) => &mut edit.more_sends,
-                (View::Mix, true, true) => &mut mix.inserts,
-                (View::Mix, true, false) => &mut mix.more_inserts,
-                (View::Mix, false, true) => &mut mix.sends,
-                (View::Mix, false, false) => &mut mix.more_sends,
-            };
-            *open = true;
+        if let Some(slot) = filled {
+            self.show_bank(false, slot);
         }
         Ok(())
+    }
+    // A newly filled slot may be in a bank that is closed.
+    fn show_bank(&mut self, insert: bool, slot: usize) {
+        let (edit, mix) = (&mut self.show, &mut self.mixer_show);
+        let open = match (self.view, insert, slot < BANK) {
+            (View::Edit, true, true) => &mut edit.inserts,
+            (View::Edit, true, false) => &mut edit.more_inserts,
+            (View::Edit, false, true) => &mut edit.sends,
+            (View::Edit, false, false) => &mut edit.more_sends,
+            (View::Mix, true, true) => &mut mix.inserts,
+            (View::Mix, true, false) => &mut mix.more_inserts,
+            (View::Mix, false, true) => &mut mix.sends,
+            (View::Mix, false, false) => &mut mix.more_sends,
+        };
+        *open = true;
     }
 }
 
