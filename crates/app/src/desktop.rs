@@ -27,6 +27,7 @@ mod delay_view;
 mod detective;
 mod devices;
 mod dialogs;
+mod downmix;
 mod drum_steps;
 mod dynamic;
 mod edit_dialogs;
@@ -448,6 +449,7 @@ struct Studio {
     session_data: Option<Box<import_data::Window>>,
     field_search: Option<Box<field::Search>>,
     alternates: alternates::Matches,
+    downmix: Option<Box<downmix::Window>>,
     exporting: Option<export_ptx::Exporting>,
     surfaces: surfaces::Surfaces,
     sync: sync::Sync,
@@ -5331,6 +5333,10 @@ impl eframe::App for Studio {
             self.audiosuite_progress(ctx);
         } else if self.dialog.is_some() {
             self.dialog_window(ctx);
+        } else if let Some(panel) = &mut self.downmix {
+            if panel.show(ctx) {
+                self.downmix = None;
+            }
         } else if self.alternates.open() {
             self.alternate_window(ctx);
         } else if self.field_search.is_some() {
@@ -5549,6 +5555,7 @@ impl Studio {
             || self.inputs.is_open()
             || self.asks_midi_out()
             || self.dialog.is_some()
+            || self.downmix.is_some()
             || self.alternates.open()
             || self.field_search.is_some()
             || self.session_data.is_some()
