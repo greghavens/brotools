@@ -665,7 +665,8 @@ impl Studio {
             && self.playback.as_ref().is_some_and(|p| {
                 p.count.is_none()
                     && p.clock().is_none()
-                    && p.ctrl.begun.load(std::sync::atomic::Ordering::Acquire)
+                    // Only a successor sets begun. All players publish beats.
+                    && p.ctrl.beats.load(std::sync::atomic::Ordering::Acquire) != 0
                     && !p.failed()
             })
             && self.part.is_none()
