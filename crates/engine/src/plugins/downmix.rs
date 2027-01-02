@@ -1,5 +1,5 @@
-//! Speaker order is explicit. The insert still sees two samples per frame.
-//! Wider sources are streamed offline and never enter the audio callback.
+//! Offline files use the selected speaker order. The live insert instead
+//! receives the native surround bus in pairs, with the front pair first.
 use super::filter::gain;
 use crate::{Result, Watch, open_audio};
 use serde::{Deserialize, Serialize};

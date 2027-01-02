@@ -223,17 +223,19 @@ impl Process for Dither {
 
 /// Both sides on one channel.
 pub struct Fold {
-    sides: [f64; 2],
+    sides: [f64; 12],
 }
 impl Fold {
     pub fn new() -> Self {
-        Self { sides: [0.; 2] }
+        Self { sides: [0.; 12] }
     }
 }
 impl Process for Fold {
     // per side: level, mute, invert; output
     fn set(&mut self, p: &[f32]) {
-        self.sides = [0, 3].map(|i| {
+        self.sides = std::array::from_fn(|ch| {
+            // The original stereo output level stays at position six.
+            let i = 3 * ch + usize::from(ch >= 2);
             super::downmix::Trim {
                 level: p[i],
                 mute: p[i + 1] > 0.5,
@@ -246,6 +248,33 @@ impl Process for Fold {
         for f in audio {
             let sum = f64::from(f[0]) * self.sides[0] + f64::from(f[1]) * self.sides[1];
             *f = [narrow(sum); 2];
+        }
+        0.
+    }
+    fn link(&mut self, others: usize) -> bool {
+        others > 0
+    }
+    fn run_linked(&mut self, audio: &mut [Frame], beside: super::Rest<'_>) -> f32 {
+        if beside.own != 0 {
+            audio.fill([0.; 2]);
+            return 0.;
+        }
+        for (i, f) in audio.iter_mut().enumerate() {
+            let mut sum = [0.; 2];
+            // Native order is L R, C LFE, surrounds, rears, then heights.
+            for (pair, channels) in beside.all.iter().enumerate() {
+                let input = channels[beside.from + i];
+                let left = f64::from(input[0]) * self.sides[pair * 2];
+                let right = f64::from(input[1]) * self.sides[pair * 2 + 1];
+                if pair == 1 {
+                    sum[0] += left + right;
+                    sum[1] += left + right;
+                } else {
+                    sum[0] += left;
+                    sum[1] += right;
+                }
+            }
+            *f = sum.map(narrow);
         }
         0.
     }
