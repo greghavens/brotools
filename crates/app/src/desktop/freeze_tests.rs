@@ -376,6 +376,10 @@ fn track_bounce_prints_the_final_down_mixer_as_stereo() -> Result<()> {
             let mut bus = Track::auxiliary("Bed".into());
             bus.routing.wide = Some(layout);
             bus.inserts.push(Insert::new("fold"));
+            if layout == Layout::Seven {
+                bus.inserts[0].bypass = true;
+                bus.inserts.push(Insert::new("width"));
+            }
             doc.tracks[0].routing.output = Some(bus.name.clone());
             doc.tracks[0].props.surround = Some(Box::new(Surround {
                 at: layout.speakers().last().unwrap().position().unwrap(),

@@ -74,9 +74,15 @@ enum Print<'a> {
 }
 impl Track {
     fn folds_to_stereo(&self, rate: u32) -> bool {
-        self.frozen.is_none()
-            && plugins::check_wide(self, rate).is_ok()
-            && self.wide_slots(rate).last().is_some_and(|slot| {
+        if self.frozen.is_some() || plugins::check_wide(self, rate).is_err() {
+            return false;
+        }
+        // The stereo rack sums and clears all remaining pairs before
+        // running its first slot, even during a Down Mixer bypass fade.
+        // Without that rack, the last wide slot must always do the fold.
+        let wide = self.wide_slots(rate);
+        wide.len() < self.inserts.len()
+            || wide.last().is_some_and(|slot| {
                 slot.plugin == "fold"
                     && slot.foreign.is_none()
                     && slot.outside.is_none()
@@ -366,7 +372,7 @@ impl Session {
         watch: &Watch,
     ) -> Result<Committed> {
         if !self.can_commit_stereo(options) {
-            return Err("Select one whole surround aux routed directly to the stereo master with an active Down Mixer last or directly before a supported stereo chain and no Down Mixer bypass automation, pan automation, sends or sidechain destinations.".into());
+            return Err("Select one whole surround aux routed directly to the stereo master without pan automation, sends or sidechain destinations. Put a stereo-only effect immediately after Down Mixer or leave Down Mixer active last without bypass automation.".into());
         }
         self.commit_jobs(project, pool, options, reserved, watch, Print::Stereo)
     }
@@ -769,7 +775,7 @@ impl Session {
             let track = self.source(i)?;
             let front_only = track.routing.wide.is_some();
             if front_only && !track.folds_to_stereo(self.sample_rate) {
-                return Err(format!("{} is a surround bus. Use Bounce Mix, or unfreeze and put an active Down Mixer last or directly before a supported stereo chain, without Down Mixer bypass automation.",track.name).into());
+                return Err(format!("{} is a surround bus. Use Bounce Mix, or unfreeze and put a stereo-only effect immediately after Down Mixer or leave Down Mixer active last without bypass automation.",track.name).into());
             }
             let name = match options.tracks.len() {
                 1 => base.to_owned(),
