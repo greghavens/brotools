@@ -1,5 +1,6 @@
 //! One open output. Players come and go on it, and the inputs heard beside
 //! them never stop for that.
+pub mod meter;
 use super::*;
 use brotools_engine::{Printing, Strips};
 use overdub::{CHUNK, Clock, MonitorIn, MonitorOut};
@@ -351,6 +352,7 @@ type Coding = Box<(u64, Option<ltc::Coder>, bool)>;
 type Pass = Box<(u64, Printing)>;
 /// Everything the output callback owns.
 pub struct Stage {
+    meter: meter::Port,
     programs: Slot<Box<Renderer>>,
     now: Option<Box<Renderer>>,
     /// Fades while the next one starts.
@@ -528,6 +530,9 @@ impl Stage {
         self.held[1] < PATIENCE * u64::from(new.strips.sample_rate())
     }
     fn install(&mut self, new: Box<Renderer>) {
+        if !new.aside && new.ctrl.prior.is_none() {
+            self.meter.restart();
+        }
         self.held[0] = 0;
         if let Some(longer) = self.longer.take_if(|c| c.0 <= new.coded)
             && let Some(old) = self.coder.replace(longer)
@@ -692,6 +697,7 @@ impl Stage {
             }
         });
         self.block = (out.len() / self.channels) as u64;
+        self.meter.begin();
         self.turn();
         if let Some(p) = &mut self.pass {
             p.1.begin();
@@ -913,6 +919,7 @@ impl Stage {
             }
             let players = [&self.now, &self.leaving].into_iter().flatten();
             let voices = [&self.voice, &self.before].into_iter().flatten();
+            self.meter.hear(frames);
             let fresh = audio_io::place(chunk, self.channels, self.first, frames);
             peak = [0, 1].map(|side| peak[side].max(fresh[side]));
             let plain = players.clone().all(|p| p.placed().next().is_none());
@@ -984,6 +991,7 @@ impl Stage {
 }
 
 pub struct Out {
+    pub meter: meter::Link,
     /// None without a device, in tests.
     _stream: Option<cpal::Stream>,
     pub id: String,
@@ -1061,7 +1069,9 @@ impl Out {
         let (wire, hands) = thru::wire();
         let (codes, code) = slot();
         let gear = gear::Gear::new(channels);
+        let (meter, port) = meter::pair();
         let stage = Stage {
+            meter: port,
             gear: gear::Playing::new(gear.clone()),
             programs: next,
             now: None,
@@ -1096,6 +1106,7 @@ impl Out {
             after: None,
         };
         let out = Self {
+            meter,
             _stream: None,
             id,
             channels,
