@@ -10,7 +10,7 @@ from urllib.parse import quote
 import wave
 
 import aaf2
-from aaf2.ama import get_wave_fmt
+from aaf2.ama import get_aifc_fmt, get_wave_fmt
 
 EXE = Path(__file__).resolve().parents[1] / "target/release" / (
     "brotools.exe" if os.name == "nt" else "brotools"
@@ -49,6 +49,26 @@ def source32(container, master, media, linked, channels, riff):
     slot = master.create_timeline_slot(48000)
     slot.segment = mob.create_source_clip(source.slot_id, media_kind="sound", length=7)
     return slot
+
+
+def aiff_source(media, channels, compressed):
+    def chunk(tag, payload):
+        return tag + struct.pack(">I", len(payload)) + payload
+
+    with wave.open(str(media), "rb") as wav:
+        samples = wav.readframes(7)
+    media.unlink()
+    common = struct.pack(">HIH", channels, 7, 16) + bytes.fromhex("400ebb80000000000000")
+    if compressed:
+        form = b"AIFC" + chunk(b"FVER", bytes.fromhex("a2805140"))
+        common += b"sowt" + bytes(2)
+    else:
+        form = b"AIFF"
+        samples = b"".join(struct.pack(">h", n) for n, in struct.iter_unpack("<h", samples))
+    form += chunk(b"COMM", common) + chunk(b"SSND", bytes(8) + samples)
+    path = media.with_suffix(".aifc" if compressed else ".AIFF")
+    path.write_bytes(chunk(b"FORM", form))
+    return path
 
 
 def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
@@ -93,12 +113,26 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
             if not linked:
                 stream = next(iter(f.content.essencedata)).open("w")
                 stream.write(media.read_bytes())
+        if issue in ("aiff", "aifc", "summary", "bad_codec"):
+            media = aiff_source(media, channels, issue in ("aifc", "bad_codec"))
+            descriptor = f.create.AIFCDescriptor()
+            descriptor["SampleRate"].value = 48000
+            descriptor.length = 7
+            summary = get_aifc_fmt(str(media))
+            if issue == "summary":
+                summary[21] = 2
+            if issue == "bad_codec":
+                summary[38:42] = b"NONE"
+            descriptor["Summary"].value = summary
+            slot.segment.mob.descriptor = descriptor
+            if not linked:
+                next(iter(f.content.essencedata)).open("w").write(media.read_bytes())
         if linked:
             locator = f.create.NetworkLocator()
-            locator["URLString"].value = "file:///Volumes/Audio/" + quote(NAME)
+            locator["URLString"].value = "file:///Volumes/Audio/" + quote(media.name)
             slot.segment.mob.descriptor["Locator"].append(locator)
             backup = f.create.NetworkLocator()
-            backup["URLString"].value = "file:///Backup/" + quote(NAME)
+            backup["URLString"].value = "file:///Backup/" + quote(media.name)
             slot.segment.mob.descriptor["Locator"].append(backup)
 
         if issue in ("chain", "multiple"):
@@ -156,7 +190,7 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
             f.content.mobs.append(second)
             duplicate = second.import_audio_essence(str(media), offline=True)
             loc = f.create.NetworkLocator()
-            loc["URLString"].value = "file:///Other/" + quote(NAME)
+            loc["URLString"].value = "file:///Other/" + quote(media.name)
             duplicate.segment.mob.descriptor["Locator"].append(loc)
             other.segment = second.create_source_clip(slot_id=duplicate.slot_id, start=0, length=4)
         else:
@@ -201,6 +235,9 @@ class RoundTrip(unittest.TestCase):
                 self.verify(Path(directory), linked, 2, 2, mapped=True)
             with self.subTest(linked=linked, mixed=True), tempfile.TemporaryDirectory() as directory:
                 self.verify(Path(directory), linked, 2, 2, mixed=True)
+            for form in ("aiff", "aifc"):
+                with self.subTest(linked=linked, form=form), tempfile.TemporaryDirectory() as directory:
+                    self.verify(Path(directory), linked, 2, 2, form=form)
             for channels in (1, 2):
                 with self.subTest(linked=linked, channels=channels, floating=True):
                     with tempfile.TemporaryDirectory() as directory:
@@ -210,9 +247,9 @@ class RoundTrip(unittest.TestCase):
                         with tempfile.TemporaryDirectory() as directory:
                             self.verify(Path(directory), linked, channels, width)
 
-    def verify(self, root, linked, channels, width, riff=False, mapped=False, mixed=False):
+    def verify(self, root, linked, channels, width, riff=False, mapped=False, mixed=False, form=None):
         chain = channels == 2 and width == 3
-        issue = "chain" if chain else "mapped" if mapped else "mixed_edits" if mixed else None
+        issue = "chain" if chain else "mapped" if mapped else "mixed_edits" if mixed else form
         media, source = fixture(root, linked, channels, width, issue, riff)
         original = source.read_bytes()
         audio = media.read_bytes()
@@ -235,6 +272,8 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(doc["minimum_frames"], 9)
         self.assertEqual(len(report["assets"]), 1)
         self.assertIn("Video", str(report["warnings"]))
+        if form:
+            self.assertEqual((dest / report["assets"][0]["path"]).read_bytes(), audio)
         if chain:
             self.assertEqual(report["composition"], "Test")
             self.assertIn("Omitted non-audio composition Rushes", report["warnings"])
@@ -264,6 +303,7 @@ class RoundTrip(unittest.TestCase):
         invalid_maps = ("zero", "third", "reversed", "duplicate", "inconsistent", "separate")
         for issue, message in [
             *((issue, "channel selection") for issue in invalid_maps),
+            ("summary", "descriptor"), ("bad_codec", "descriptor"),
             ("align", "descriptor"), ("byte_rate", "descriptor"),
             ("channels", "channel selection"), ("collision", "ambiguous original"),
             ("range", "exceeds source slot"), ("duration", "duration mismatch"),
