@@ -1095,6 +1095,12 @@ fn hosted_peer_keeps_its_inverted_trim_during_edits() -> Result<()> {
     verify_hosted_pair(&[2, 1], 1, true, Peer::Static)
 }
 #[test]
+fn hosted_peer_keeps_static_balance_and_trim_in_either_order() -> Result<()> {
+    verify_hosted_pair(&[2, 1], 0, false, Peer::BalanceLast)?;
+    verify_hosted_pair(&[2, 1], 1, true, Peer::BalanceLast)?;
+    verify_hosted_pair(&[1, 2], 0, true, Peer::BalanceFirst)
+}
+#[test]
 fn moving_trim_follows_the_uninterrupted_gain_on_a_longest_hosted_peer() -> Result<()> {
     verify_hosted_pair(&[2, 1], 0, false, Peer::Moving)?;
     verify_hosted_pair(&[2, 1], 1, false, Peer::Seeking)?;
@@ -1105,6 +1111,8 @@ fn moving_trim_follows_the_uninterrupted_gain_on_a_longest_hosted_peer() -> Resu
 enum Peer {
     Plain,
     Static,
+    BalanceFirst,
+    BalanceLast,
     Moving,
     Switches,
     Seeking,
@@ -1116,6 +1124,12 @@ fn verify_hosted_pair(
     peer: Peer,
 ) -> Result<()> {
     let peer_trim = peer != Peer::Plain;
+    // Use exact stereo multipliers independent of either effect.
+    let balance = match peer {
+        Peer::BalanceFirst => Some((-0.625, [1., 0.375], true)),
+        Peer::BalanceLast => Some((0.375, [0.625, 1.], false)),
+        _ => None,
+    };
     const SEEK: usize = 25_889;
     let seeking = peer == Peer::Seeking;
     let switches = peer == Peer::Switches || seeking;
@@ -1184,7 +1198,13 @@ fn verify_hosted_pair(
                     }
                 }
             }
-            doc.tracks[peer].inserts.push(trim);
+            let slots = &mut doc.tracks[peer].inserts;
+            slots.push(trim);
+            if let Some((position, _, first)) = balance {
+                let mut pan = Insert::new("balance");
+                pan.params.insert("position".into(), position);
+                slots.insert(slots.len() - usize::from(first), pan);
+            }
             Ok([peer].into())
         })?;
     }
@@ -1262,11 +1282,71 @@ fn verify_hosted_pair(
     plugs.still(true);
     assert!(desk.studio.hosted_edit(&append).is_none());
     plugs.still(false);
-    if moving && counts[1 - target] < count {
+    if (moving || balance.is_some()) && counts[1 - target] < count {
         assert!(desk.studio.hosted_edit(&append).is_none());
         return Ok(());
     }
     assert!(desk.studio.hosted_edit(&append).is_some());
+    if balance.is_some() {
+        let other = 1 - target;
+        let original = desk.studio.doc.clone().unwrap();
+        for index in counts[other]..counts[other] + 2 {
+            let slot = &original.tracks[other].inserts[index];
+            let live = desk.studio.playback.as_ref().unwrap().inserts[other][index]
+                .as_ref()
+                .unwrap()
+                .clone();
+            let mut changed = slot.clone();
+            changed.params.clear();
+            live.update(&changed);
+            assert!(desk.studio.hosted_edit(&append).is_none());
+            live.update(slot);
+            let lane = if slot.plugin == "trim" {
+                "gain"
+            } else {
+                "position"
+            };
+            for fail in ["ride", "suspend", "bypass", "repeat", "stateful", "write"] {
+                let mut altered = original.clone();
+                let t = &mut altered.tracks[other];
+                let native = &mut t.inserts[index];
+                match fail {
+                    "ride" => {
+                        native.moves.insert(
+                            lane.into(),
+                            vec![brotools_engine::GainPoint {
+                                frame: 0,
+                                gain: 0.5,
+                                step: true,
+                            }]
+                            .into(),
+                        );
+                    }
+                    "suspend" => {
+                        native.suspended.insert(lane.into());
+                    }
+                    "bypass" => native.bypass = true,
+                    "repeat" => {
+                        *native = Insert::new(if slot.plugin == "trim" {
+                            "balance"
+                        } else {
+                            "trim"
+                        })
+                    }
+                    "stateful" => *native = Insert::new("verb"),
+                    _ => t.props.automation.mode = brotools_engine::AutomationMode::Write,
+                }
+                desk.studio.doc = Some(altered.clone());
+                altered.tracks[target].inserts.push(Insert::new("trim"));
+                assert!(
+                    desk.studio.hosted_edit(&altered).is_none(),
+                    "{index} {fail}"
+                );
+            }
+            desk.studio.doc = Some(original.clone());
+        }
+        assert!(desk.studio.hosted_edit(&append).is_some());
+    }
     if moving {
         let original = desk.studio.doc.clone().unwrap();
         for fail in [
@@ -1315,8 +1395,7 @@ fn verify_hosted_pair(
             .params
             .clear();
         assert!(desk.studio.hosted_edit(&changed).is_none());
-        // Keep the peer identical in both mixes. Only one Trim
-        // after a nonempty hosted prefix is eligible.
+        // The retained suffix must remain unchanged after a hosted prefix.
         let original = desk.studio.doc.clone().unwrap();
         let slots = &original.tracks[peer].inserts;
         let prefix = &slots[..slots.len() - 1];
@@ -1464,7 +1543,16 @@ fn verify_hosted_pair(
                 let second = desk.music[(at - SHIFT) % desk.music.len()];
                 let reference = match &uninterrupted {
                     Some(frames) => frames[at],
-                    None => [0, 1].map(|i| expected[i] * gain + second[i] * second_gain),
+                    None => [0, 1].map(|i| {
+                        let scale = balance.map_or(1., |(_, factors, _)| factors[i]);
+                        let a = expected[i] * gain;
+                        let b = second[i] * second_gain;
+                        if target == 0 {
+                            a + b * scale
+                        } else {
+                            a * scale + b
+                        }
+                    }),
                 };
                 assert!(
                     (frame[0] - reference[0]).abs() < 1e-6
