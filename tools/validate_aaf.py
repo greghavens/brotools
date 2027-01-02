@@ -334,7 +334,7 @@ class RoundTrip(unittest.TestCase):
                 dest = root / "new"
                 refused = convert(source, dest)
                 self.assertNotEqual(refused.returncode, 0)
-                self.assertIn("mixed AAF media", refused.stderr)
+                self.assertIn("MixedRates(48000)", refused.stderr)
                 self.assertFalse(dest.exists())
                 for hz in ("0", "44100"):
                     self.assertNotEqual(convert("--aaf-rate", hz, source, dest).returncode, 0)
