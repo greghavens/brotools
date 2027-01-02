@@ -584,7 +584,13 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     now.bind_media(&project).unwrap();
     let (mut drawn, mut changed) = (0, 0);
     let mut lowered = Vec::new();
-    let homes = opened.homes.iter().map(|h| h.origin).collect::<Vec<_>>();
+    let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
+    let homes = opened
+        .homes
+        .iter()
+        .filter(|h| strips[h.strip].kind != super::mixer::Kind::Folder)
+        .map(|h| h.origin)
+        .collect::<Vec<_>>();
     let tracks = now.tracks.iter_mut();
     let tracks = tracks.filter(|t| t.origin.is_some_and(|o| homes.contains(&o)));
     // Ramps are close to the source, not equal. Each strip gets a time of its
