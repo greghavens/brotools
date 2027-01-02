@@ -174,7 +174,7 @@ fn unplaced(
     fallback: String,
     ppq: u64,
     score: &Score,
-) -> Result<Phrase> {
+) -> Result<Vec<Phrase>> {
     let source = clip.note_window(score)?;
     let ticks = source.window_ticks();
     let (at, end) = (fine(ticks.start, ppq)?, fine(ticks.end, ppq)?);
@@ -214,14 +214,13 @@ fn unplaced(
                     velocity: *velocity,
                     release: off.data[1],
                     channel: 0,
+                    // A muted source has no playback interval. Separation
+                    // checks key releases in ticks and the pedal state.
                     start: 0,
                     stop: 0,
                 });
             }
-            (0xb0, [number, value], None)
-                if CONTROLS.contains(number)
-                    && controls.first().is_none_or(|c| c.number == *number) =>
-            {
+            (0xb0, [number, value], None) if CONTROLS.contains(number) => {
                 controls.push(Control {
                     at: i64::try_from(on)?,
                     number: *number,
@@ -233,13 +232,24 @@ fn unplaced(
     }
     notes.sort_by_key(|n| n.at);
     controls.sort_by_key(|c| c.at);
-    Ok(Phrase {
+    let mut copies = vec![Phrase {
         name,
         at,
         end,
         notes,
         controls,
-    })
+    }];
+    separate_controls(&mut copies).ok_or("sustain and modulation cannot be separated safely")?;
+    // Without a playlist to order these copies, keep the original name
+    // on the first and identify each continuation explicitly.
+    let (first, rest) = copies.split_first_mut().ok_or("missing muted MIDI clip")?;
+    for (i, piece) in rest.iter_mut().enumerate() {
+        piece.name = format!("{}-{:02}", first.name, i + 2);
+        if piece.name.len() > 255 {
+            return Err("unsupported continuation name".into());
+        }
+    }
+    Ok(copies)
 }
 
 /// Every verified playback chunk carries at most one controller list.
@@ -494,6 +504,7 @@ pub(super) fn part(
     let lost = lost.into_iter().filter(|l| l.0).map(|l| l.1.to_owned());
     let mut unlisted = Vec::new();
     let windows = unplaced_clips.len();
+    let (mut muted, mut muted_cuts) = (0, 0);
     for (index, clip) in t
         .clips
         .iter()
@@ -502,7 +513,11 @@ pub(super) fn part(
     {
         let label = format!("{}-{:02}", t.name, index + 1);
         match unplaced(clip, label, ppq, score) {
-            Ok(phrase) => unplaced_clips.push(phrase),
+            Ok(copies) => {
+                muted += 1;
+                muted_cuts += copies.len() - 1;
+                unplaced_clips.extend(copies);
+            }
             Err(why) => unlisted.push(format!(
                 "muted MIDI clip {} left out because of {why}",
                 index + 1
@@ -511,6 +526,10 @@ pub(super) fn part(
     }
     let counted = [
         (short, "notes without any length, which are left out"),
+        (
+            muted_cuts,
+            "extra Clip List boundaries in muted MIDI clips to keep sustain and modulation separate",
+        ),
         (
             separated.unwrap_or_default(),
             "extra MIDI clip boundaries to keep sustain and modulation separate",
@@ -531,7 +550,7 @@ pub(super) fn part(
         .collect();
     let part = Part {
         phrases,
-        muted: unplaced_clips.len() - windows,
+        muted,
         unplaced: unplaced_clips,
         played,
         controls,
