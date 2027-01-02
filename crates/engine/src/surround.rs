@@ -814,6 +814,12 @@ pub(super) fn is_part(exit: usize, output: Option<usize>) -> bool {
 }
 
 impl Track {
+    /// A wide auxiliary can move a group but cannot be one mono or stereo object.
+    pub fn can_anchor(&self) -> bool {
+        self.has_place()
+            || (self.routing.wide.is_some() && self.routing.auxiliary && !self.is_master())
+    }
+
     /// Whether it can stand somewhere among the speakers, and so be an object. A surround
     /// bus has its channels there already.
     pub fn has_place(&self) -> bool {
@@ -1003,8 +1009,9 @@ impl Session {
             ..Default::default()
         });
         if sub {
+            let bus = self.tracks[pairs[LFE / 2]].name.clone();
             self.tracks[right].routing.sends.push(Send {
-                bus: self.tracks[pairs[LFE / 2]].name.clone(),
+                bus,
                 gain: 1.,
                 pan: to_side(true),
                 ..Default::default()
