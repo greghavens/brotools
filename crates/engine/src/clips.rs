@@ -25,18 +25,55 @@ fn read_amp<'de, D: serde::Deserializer<'de>>(
 }
 
 pub(super) fn check_amp(values: &BTreeMap<String, f32>) -> Result<()> {
-    let spec = plugins::spec("amp").ok_or("Bro Amp unavailable")?;
+    check_controls("amp", values)
+}
+
+fn check_controls(id: &str, values: &BTreeMap<String, f32>) -> Result<()> {
+    let spec = plugins::spec(id).ok_or("guitar processor unavailable")?;
     for (name, value) in values {
         let param = spec
             .params
             .iter()
             .find(|p| p.id == name)
-            .ok_or("unknown Bro Amp control")?;
+            .ok_or("unknown guitar control")?;
         if !value.is_finite() || param.tidy(*value) != *value {
-            return Err("invalid Bro Amp setting".into());
+            return Err("invalid guitar setting".into());
         }
     }
     Ok(())
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Pedal {
+    pub slot: usize,
+    pub plugin: String,
+    pub bypass: bool,
+    pub params: BTreeMap<String, f32>,
+}
+pub(super) fn check_pedals(chain: &[Pedal]) -> Result<()> {
+    if chain.len() >= plugins::MAX_INSERTS || chain.windows(2).any(|w| w[0].slot >= w[1].slot) {
+        return Err("invalid pedal order".into());
+    }
+    for pedal in chain {
+        if pedal.slot > chain.len()
+            || !matches!(
+                pedal.plugin.as_str(),
+                "tuner" | "drive" | "chorus" | "flanger" | "tapeecho"
+            )
+        {
+            return Err("expected native guitar pedals or tuner alongside Bro Amp".into());
+        }
+        check_controls(&pedal.plugin, &pedal.params)?;
+    }
+    Ok(())
+}
+fn read_pedals<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> std::result::Result<Arc<[Pedal]>, D::Error> {
+    let chain = Arc::<[Pedal]>::deserialize(reader)?;
+    check_pedals(&chain).map_err(serde::de::Error::custom)?;
+    Ok(chain)
 }
 
 /// Clips by track and place in it.
@@ -48,6 +85,11 @@ pub const MAX_CLIP_GAIN: f32 = 63.095_734;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClipProps {
+    #[serde(
+        skip_serializing_if = "<[Pedal]>::is_empty",
+        deserialize_with = "read_pedals"
+    )]
+    pub pedals: Arc<[Pedal]>,
     /// Clip List snapshot, never applied automatically during playback.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_amp")]
     pub amp: Option<std::sync::Arc<BTreeMap<String, f32>>>,
