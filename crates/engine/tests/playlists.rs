@@ -295,11 +295,17 @@ fn both_sides_of_a_pair_switch_together() -> Result<()> {
         rating: true,
         ..Default::default()
     };
-    let choices = b.doc.matching_alternates((3, 0), rule)?;
-    assert_eq!(choices.len(), 1);
-    assert!(choices[0].replacement(&b.path).is_err());
-    let [(right, a), (left, both)] = choices[0].linked_replacements(&b.path)?;
-    assert_eq!((right, a.offset, left, both.offset), (3, 103, 2, 102));
+    for (selected, other) in [(2, 3), (3, 2)] {
+        let choices = b.doc.matching_alternates((selected, 0), rule)?;
+        assert_eq!(choices.len(), 1);
+        assert!(choices[0].replacement(&b.path).is_err());
+        let [(first, a), (second, b)] = choices[0].linked_replacements(&b.path)?;
+        assert_eq!((first, second), (selected, other));
+        assert_eq!(
+            (a.offset, b.offset),
+            (100 + first as u64, 100 + second as u64)
+        );
+    }
     b.doc.tracks[l].clips[0].props.rating = Some(3);
     assert!(b.doc.matching_alternates((3, 0), rule)?.is_empty());
     b.doc.tracks[l].clips[0].props.rating = Some(4);
