@@ -117,6 +117,23 @@ pub fn prepare(
     if size == Size::Preview {
         program.args(["-vf", "scale=-2:min(ih\\,720)"]);
     }
+    // A reordered final picture can retain a decode duration that extends
+    // beyond the end of the source edit list. Keep its visible duration.
+    // Fragmented input and MXF can still require conversion to be read at all.
+    let timing = if kind == "mov" {
+        open(input).ok().and_then(|m| m.timing)
+    } else {
+        None
+    };
+    if let Some(times) = &timing {
+        let last = times.boundaries.len() - 2;
+        let ticks = times.boundaries[last + 1] - times.boundaries[last];
+        let duration = format!(
+            r"setts=duration=if(eq(N\,{last})\,round({ticks}/{}/TB)\,DURATION)",
+            times.clock
+        );
+        program.args(["-bsf:v", &duration]);
+    }
     // Restore gaps between audio packets instead of pulling later audio forward.
     if audio {
         program.args([
@@ -149,6 +166,20 @@ pub fn prepare(
         return Err("ffmpeg could not make a complete optimized movie".into());
     }
     let movie = open(&path)?;
+    if let Some(times) = timing {
+        let matches = |(i, &ticks): (usize, &u64)| {
+            let (at, clock) = match &movie.timing {
+                Some(copy) => (u128::from(copy.boundaries[i]), copy.clock),
+                None => (i as u128 * u128::from(movie.pace[1]), movie.pace[0]),
+            };
+            at * u128::from(times.clock) == u128::from(ticks) * u128::from(clock)
+        };
+        if times.boundaries.len() != movie.count as usize + 1
+            || !times.boundaries.iter().enumerate().all(matches)
+        {
+            return Err("the optimized movie would change the picture times".into());
+        }
+    }
     if movie.codec != Codec::Png {
         return Err("expected independent PNG pictures".into());
     }
