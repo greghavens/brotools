@@ -2,7 +2,7 @@
 //! in a new file, so that Undo can take it back. No file is ever changed.
 use super::*;
 use crate::{multitrack::TrackTake, record};
-use brotools_engine::{Clip, Container, Depth, NewFile, Reserved, WavTake};
+use brotools_engine::{Clip, Container, Depth, NewFile, Reserved, Side, WavTake};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -50,10 +50,155 @@ impl Drop for Made {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Update<'a> {
+    old: &'a Clip,
+    new: &'a Clip,
+    id: Option<[u32; 4]>,
+}
+type Updates<'a> = BTreeMap<&'a PathBuf, Option<Update<'a>>>;
+
+// Each side may play one recording and use several more to find transients.
+// Resolve all those identities before changing the clip or its analysis order.
+fn live_update(c: &Clip, changes: &Updates<'_>) -> Option<Clip> {
+    let warp = c.props.warp.as_ref()?;
+    warp.live.as_ref()?;
+    if c.props.lock.edit
+        || c.props.lock.time
+        || c.props.notes.is_some()
+        || !c.props.groups.is_empty()
+        || c.props.channel.is_some()
+        || warp.media != c.media
+        || warp.sha256 != c.sha256
+        || warp.right != c.right
+    {
+        return None;
+    }
+    let sides = |clip: &Clip| {
+        clip.files()
+            .map(|(media, hash)| Side {
+                media: media.into(),
+                sha256: hash.map(str::to_owned),
+            })
+            .collect::<Vec<_>>()
+    };
+    let own = sides(c);
+    let mut cuts = if warp.cuts.is_empty() && own.len() == 1 {
+        own.clone()
+    } else {
+        warp.cuts.clone()
+    };
+    let distinct = cuts.iter().map(|s| &s.media).collect::<BTreeSet<_>>().len() == cuts.len();
+    if !distinct || !own.iter().all(|s| cuts.contains(s)) {
+        return None;
+    }
+    let mut changed = false;
+    let mut next = c.clone();
+    let mut audible = own.clone();
+    let complete = cuts == own;
+    for cut in &mut cuts {
+        let Some(update) = changes.get(&cut.media) else {
+            continue;
+        };
+        let Update { old, new, id } = (*update)?;
+        let before = sides(old);
+        let after = sides(new);
+        let source = before.iter().position(|s| s == cut)?;
+        if old.props.channel.is_some()
+            || before
+                .iter()
+                .any(|s| !matches!(changes.get(&s.media),Some(Some(u)) if std::ptr::eq(u.old,old)))
+        {
+            return None;
+        }
+        changed = true;
+        if before.len() != after.len() {
+            // Only the complete stereo owner can change file layout.
+            if before != own || !complete {
+                return None;
+            }
+            audible = after.clone();
+            cuts = after;
+            if c.props.recorded_on != id {
+                next.props.recorded_on = None;
+            }
+            break;
+        }
+        if let Some(index) = own.iter().position(|s| s == cut) {
+            audible[index] = after[source].clone();
+            if c.props.recorded_on != id {
+                next.props.recorded_on = None;
+            }
+        }
+        cut.clone_from(&after[source]);
+    }
+    if !changed {
+        return None;
+    }
+    next.media.clone_from(&audible[0].media);
+    next.sha256.clone_from(&audible[0].sha256);
+    next.right = audible.get(1).cloned();
+    let map = next.props.warp.as_mut()?;
+    map.media.clone_from(&next.media);
+    map.sha256.clone_from(&next.sha256);
+    map.right.clone_from(&next.right);
+    map.cuts = if cuts.len() == 1 { Vec::new() } else { cuts };
+    Some(next)
+}
+
+fn follow_live(doc: &mut Session, changes: &Updates<'_>) {
+    if changes.is_empty() {
+        return;
+    }
+    let mut pairs = BTreeMap::new();
+    for (t, track) in doc.tracks.iter_mut().enumerate() {
+        if track.frozen.is_some() {
+            continue;
+        }
+        for (i, clip) in track.clips.iter_mut().enumerate() {
+            let Some(next) = live_update(clip, changes) else {
+                continue;
+            };
+            if let Some(take) = track.take.filter(|p| p.side != 0) {
+                // A locked, incomplete or incompatible partner blocks both sides.
+                let pair = pairs
+                    .entry((take.group, take.lane, i))
+                    .or_insert([None, None]);
+                if matches!(take.side, 1 | 2) {
+                    pair[usize::from(take.side - 1)] = Some((t, next));
+                }
+            } else {
+                *clip = next;
+            }
+        }
+    }
+    for ((_, _, i), pair) in pairs {
+        let [Some((l, a)), Some((r, b))] = pair else {
+            continue;
+        };
+        if (a.start, a.frames, a.offset, a.props.layer)
+            != (b.start, b.frames, b.offset, b.props.layer)
+            || a.right.is_some()
+            || b.right.is_some()
+            || a.props.warp.as_ref().map(|w| &w.cuts) != b.props.warp.as_ref().map(|w| &w.cuts)
+        {
+            continue;
+        }
+        doc.tracks[l].clips[i] = a;
+        doc.tracks[r].clips[i] = b;
+    }
+    for clip in &mut doc.loose {
+        if let Some(next) = live_update(clip, changes) {
+            *clip = next;
+        }
+    }
+}
+
 /// Explicitly follow one unambiguous full-source replacement in this
 /// session only. The original bytes and the undo snapshot never change.
 pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven) {
     let mut changes = BTreeMap::new();
+    let mut updates = Updates::new();
     for i in inside {
         let Some((old, Ok((new, made)))) = woven.get(i) else {
             continue;
@@ -62,12 +207,19 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
             .props
             .recording_id
             .filter(|&id| Some(id) == old.props.recorded_on);
+        for media in std::iter::once(&old.media).chain(old.right.iter().map(|s| &s.media)) {
+            updates
+                .entry(media)
+                .and_modify(|v| *v = None)
+                .or_insert(made.layout.map(|_| Update { old, new, id }));
+        }
         let replacement = made.layout.map(|layout| (old, new, layout, id));
         changes
             .entry(&old.media)
             .and_modify(|v| *v = None)
             .or_insert(replacement);
     }
+    follow_live(doc, &updates);
     let clips = doc
         .tracks
         .iter_mut()
@@ -80,6 +232,7 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
         if c.props.lock.edit
             || c.props.lock.time
             || c.props.notes.is_some()
+            || c.props.warp.is_some()
             || !c.props.groups.is_empty()
             || c.sha256 != old.sha256
             || c.right != old.right
@@ -105,23 +258,6 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
                 }
             }
             _ => continue,
-        }
-        if let Some(warp) = &mut c.props.warp {
-            // Only a live, single-source map can keep using the same
-            // recording coordinates without creating a new render.
-            if warp.live.is_none()
-                || !warp.cuts.is_empty()
-                || c.props.channel.is_some()
-                || warp.media != c.media
-                || warp.sha256 != c.sha256
-                || warp.right != c.right
-                || c.right.is_some()
-                || right.is_some()
-            {
-                continue;
-            }
-            warp.media.clone_from(media);
-            warp.sha256.clone_from(hash);
         }
         c.media.clone_from(media);
         c.sha256.clone_from(hash);
