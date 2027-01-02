@@ -493,6 +493,9 @@ impl AssetBudget {
         if file.starts_with(&root) {
             return self.capture(folder, name);
         }
+        if regular(folder, Path::new("manifest.ttl")).is_none() {
+            return Ok(None);
+        }
         let Some(parent) = root.parent() else {
             return Ok(None);
         };
@@ -524,6 +527,7 @@ impl AssetBudget {
             .split_at_checked(64)
             .ok_or("missing LV2 sibling digest")?;
         let path = std::str::from_utf8(name)?;
+        regular(folder, Path::new("manifest.ttl")).ok_or("missing or linked LV2 plug-in bundle")?;
         let root = folder.canonicalize()?;
         let mark = self
             .sibling(&root, uri, key, path)?
@@ -592,6 +596,117 @@ fn declares(facts: &Facts, uri: &str, key: &str, path: &str) -> bool {
         let mut values=facts.of(node,key);
         matches!((values.next(),values.next()),(Some(Term::Text(name,Literal::LocalPath(doc))),None) if &**doc=="manifest.ttl" && &**name==path)
     })
+}
+
+#[test]
+fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
+    use std::{ffi::CString, fs};
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("Before");
+    let plugin = base.join("Unit.lv2");
+    let bank = base.join("Bank.lv2");
+    fs::create_dir_all(&plugin)?;
+    fs::write(plugin.join("manifest.ttl"), "")?;
+    fs::create_dir_all(bank.join("Media"))?;
+    let declaration = r#"<urn:test:bank> a <http://lv2plug.in/ns/ext/presets#Preset> ;
+      <http://lv2plug.in/ns/lv2core#appliesTo> <urn:test:unit> ;
+      <http://lv2plug.in/ns/ext/state#state> [ <urn:test:wave> "Media/tone.wav"^^<http://lv2plug.in/ns/ext/atom#Path> ] ."#;
+    fs::write(bank.join("manifest.ttl"), declaration)?;
+    fs::write(bank.join("Media/tone.wav"), b"wave")?;
+    let absolute_path = |bank: &Path| -> Result<Vec<u8>> {
+        let full = bank.join("Media/tone.wav").canonicalize()?;
+        Ok(CString::new(full.to_str().ok_or("non-UTF8 fixture")?)?.into_bytes_with_nul())
+    };
+    let (uri, key) = ("urn:test:unit", "urn:test:wave");
+    let name = absolute_path(&bank)?;
+    let mut budget = AssetBudget::default();
+    for (id, property) in [("urn:other", key), (uri, "urn:other")] {
+        assert!(
+            budget
+                .capture_preset(&plugin, id, property, &name)?
+                .is_none()
+        );
+    }
+    let saved = budget
+        .capture_preset(&plugin, uri, key, &name)?
+        .ok_or("missing sibling reference")?;
+    for mut tiny in [
+        AssetBudget {
+            files: 1,
+            bytes: 1 << 20,
+        },
+        AssetBudget {
+            files: 3,
+            bytes: declaration.len() as u64,
+        },
+    ] {
+        assert!(tiny.capture_preset(&plugin, uri, key, &name)?.is_none());
+        assert!(tiny.resolve_preset(&plugin, uri, key, &saved).is_err());
+    }
+    let after = temp.path().join("After");
+    fs::rename(&base, &after)?;
+    assert!(!base.exists());
+    let plugin = after.join("Unit.lv2");
+    let bank = after.join("Bank.lv2");
+    let restore = |id, property, data: &[u8]| {
+        AssetBudget::default().resolve_preset(&plugin, id, property, data)
+    };
+    assert_eq!(restore(uri, key, &saved)?, absolute_path(&bank)?);
+    assert!(restore("urn:other", key, &saved).is_err());
+    assert!(restore(uri, "urn:other", &saved).is_err());
+    for path in [
+        "",
+        "../Bank.lv2/Media/tone.wav",
+        "Bank.lv2//Media/tone.wav",
+        "Bank.lv2/./Media/tone.wav",
+        "Bank.lv2/../Media/tone.wav",
+        "Bank.lv2/Media/%74one.wav",
+        "/Bank.lv2/Media/tone.wav",
+        "Bank.lv2/Media\\tone.wav",
+        "Bank.lv2/Media/tone.wav:extra",
+        "Bank.lv2/Media",
+        "Bank.lv2/Media/tone.wav/",
+    ] {
+        let malformed = [&saved[..SIBLING.len() + 64], path.as_bytes()].concat();
+        assert!(restore(uri, key, &malformed).is_err());
+    }
+    let manifest = bank.join("manifest.ttl");
+    for changed in [
+        declaration.replace(uri, "urn:different"),
+        declaration.replace(key, "urn:different"),
+        declaration.replace("Media/tone.wav", "Media/other.wav"),
+        format!("{declaration}\n# changed"),
+    ] {
+        fs::write(&manifest, changed)?;
+        assert!(restore(uri, key, &saved).is_err());
+    }
+    fs::write(&manifest, declaration)?;
+    let file = bank.join("Media/tone.wav");
+    fs::write(&file, b"wAve")?;
+    assert!(restore(uri, key, &saved).is_err());
+    fs::remove_file(&file)?;
+    assert!(restore(uri, key, &saved).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let other = bank.join("Media/copy.wav");
+        fs::write(&other, b"wave")?;
+        symlink(other, &file)?;
+        assert!(restore(uri, key, &saved).is_err());
+        fs::remove_file(&file)?;
+        fs::write(&file, b"wave")?;
+        let other = bank.join("copy.ttl");
+        fs::rename(&manifest, &other)?;
+        symlink(&other, &manifest)?;
+        assert!(restore(uri, key, &saved).is_err());
+        fs::remove_file(&manifest)?;
+        fs::rename(other, &manifest)?;
+        let alias = after.join("Alias.lv2");
+        fs::rename(&bank, &alias)?;
+        symlink(alias, &bank)?;
+        assert!(restore(uri, key, &saved).is_err());
+    }
+    Ok(())
 }
 
 #[test]
