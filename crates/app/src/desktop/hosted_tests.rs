@@ -327,6 +327,9 @@ fn a_save_goes_on_without_one_that_is_off() -> Result<()> {
             .is_some_and(|s| s.state() == State::Off)
     });
     desk.look();
+    let mut append = desk.studio.doc.clone().unwrap();
+    append.tracks[0].inserts.push(Insert::new("trim"));
+    assert!(desk.studio.hosted_append(&append).is_none());
     assert!(
         desk.studio
             .hosts
@@ -1039,9 +1042,13 @@ fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Resul
     })?;
     let host = desk.opened(&plugs, 0);
     desk.studio.run(Action::Play)?;
+    assert!(!host.statuses()[0].is_processing());
     desk.until("half-level backing", |s| s.cursor > 8192);
     let mut append = desk.studio.doc.clone().unwrap();
     append.tracks[0].inserts.push(Insert::new("trim"));
+    plugs.still(true);
+    assert!(desk.studio.hosted_append(&append).is_none());
+    plugs.still(false);
     assert!(desk.studio.hosted_append(&append).is_some());
     append.tracks[0].inserts[1] = Insert::new("drums");
     assert!(desk.studio.hosted_append(&append).is_none());
