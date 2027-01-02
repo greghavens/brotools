@@ -62,6 +62,9 @@ pub struct Routing {
     /// Where one that is led plays if there are two channels. Only set for playback.
     #[serde(skip)]
     pub(super) fold: [Frame; 2],
+    /// Width boundary retained before frozen inserts become placeholders.
+    #[serde(skip)]
+    pub(super) frozen_wide: Option<usize>,
     /// Plays audio of its own and takes no input. Only set for playback.
     #[serde(skip)]
     pub(super) frozen: bool,
@@ -894,7 +897,7 @@ impl Graph {
         let asleep = crate::takes::asleep(tracks);
         let slots = |t: &Track| {
             if t.routing.led_by.is_some() {
-                t.wide_slots().len()
+                t.wide_slots(rate).len()
             } else {
                 t.inserts.len()
             }
@@ -942,6 +945,14 @@ impl Graph {
                 }
                 let lead = t.routing.led_by.unwrap_or(i);
                 if tracks[lead].routing.wide.is_some() {
+                    if i == lead {
+                        let wide = t.wide_slots(rate).len();
+                        if wide < t.inserts.len() {
+                            // Missing and frozen slots have controls placeholders
+                            // but no processors in the compact rack.
+                            racks[i].wide_count = Some(live[i][..wide].iter().flatten().count());
+                        }
+                    }
                     let others = tracks.iter().enumerate();
                     let others = others.filter(|(_, t)| t.routing.led_by == Some(lead));
                     let before = others.clone().filter(|o| o.0 < i).count();

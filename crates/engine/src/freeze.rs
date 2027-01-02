@@ -141,6 +141,10 @@ impl Session {
             let Some(frozen) = track.frozen.take() else {
                 continue;
             };
+            let wide = track.wide_slots(self.sample_rate).len();
+            if wide < track.inserts.len() {
+                track.routing.frozen_wide = Some(wide.max(frozen.inserts));
+            }
             let slots = track.inserts.get_mut(..frozen.inserts);
             let slots = slots.ok_or_else(|| format!("invalid frozen audio on {}", track.name))?;
             let late = match asleep {
