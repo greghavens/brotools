@@ -219,6 +219,84 @@ impl Session {
         let used = used.map(|f| f.made).max().unwrap_or_default();
         Ok(now.max(used.checked_add(1).ok_or("freeze limit")?))
     }
+    /// The direct audio inputs of a mixed-delay stereo aux. Freezing them
+    /// separately keeps their delay lines and the actual bus processing live.
+    /// Offer the entire input set or none, never just the eligible subset.
+    pub fn freezable_bus_inputs(&self, bus: usize) -> Option<Vec<usize>> {
+        let aux = self.source(bus).ok()?;
+        let simple = |i: usize, t: &Track| {
+            self.is_shown(i)
+                && t.frozen.is_none()
+                && t.take.is_none()
+                && t.routing.sends.is_empty()
+                && t.routing.pair.is_none()
+                && t.routing.wide.is_none()
+                && t.props.surround.is_none()
+                && t.props.groups.is_empty()
+                && t.props.within.is_none()
+                && t.input.is_none()
+                && !t.props.input_only.0
+        };
+        if !self.is_compensated()
+            || aux.kind() != Kind::Auxiliary
+            || !simple(bus, aux)
+            || aux.routing.output.is_some()
+            || aux.pan.is_some_and(|p| p.right.is_none())
+            || !aux.clips.is_empty()
+            || aux.inserts.iter().any(|s| s.key.is_some())
+        {
+            return None;
+        }
+        let mut inputs = Vec::new();
+        let mut offsets = BTreeSet::new();
+        for (i, t) in self.tracks.iter().enumerate() {
+            if t.routing.sends.iter().any(|send| send.bus == aux.name) {
+                return None;
+            }
+            if t.routing.output.as_ref() != Some(&aux.name) {
+                continue;
+            }
+            self.source(i).ok()?;
+            let delay = t.props.delay;
+            if t.kind() != Kind::Audio
+                || !simple(i, t)
+                || t.clips.is_empty()
+                || t.props.elastic.is_some()
+                || self.grouping.saturation.active(t)
+                || delay.offset_off
+                || delay.unreported
+                || delay.offset.unsigned_abs() > delay_limit(self.sample_rate) as u64
+                || t.inserts.iter().any(|s| {
+                    s.plugin != "trim"
+                        || s.foreign.is_some()
+                        || s.outside.is_some()
+                        || s.hardware.is_some()
+                        || s.key.is_some()
+                        || !s.moves.is_empty()
+                })
+            {
+                return None;
+            }
+            inputs.push(i);
+            offsets.insert(delay.offset);
+        }
+        let names = inputs
+            .iter()
+            .copied()
+            .chain([bus])
+            .map(|i| &self.tracks[i].name)
+            .collect::<BTreeSet<_>>();
+        if self
+            .tracks
+            .iter()
+            .flat_map(|t| &t.inserts)
+            .filter_map(|s| s.key.as_ref())
+            .any(|name| names.contains(name))
+        {
+            return None;
+        }
+        (offsets.len() > 1).then_some(inputs)
+    }
     /// Render these tracks, each through its inserts or up to the one named,
     /// and play the audio in their place. Names in `reserved` belong to files
     /// that undo may still need. Returns the new files.
