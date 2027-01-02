@@ -1,13 +1,17 @@
 //! Destination samples are authoritative. Opening a control must never
 //! round a nonintegral number of seconds, beats or timecode frames.
 mod pitch;
+mod shift;
 use super::*;
-use brotools_engine::audiosuite::{Command, TimeFit};
+use brotools_engine::audiosuite::{Command, Shift, TimeFit, Treatment};
 use std::ops::Range;
 
 pub(super) struct Form {
     pub(super) id: u64,
     pitch: Option<pitch::Pitch>,
+    units: rulers::Units,
+    bypass: bool,
+    clipped: bool,
     source: Range<u64>,
     rate: u32,
     bpm: f64,
@@ -18,6 +22,9 @@ impl Form {
         let fit = TimeFit::new(source.end - source.start);
         Self {
             id: 0,
+            units: rulers::Units::Samples,
+            bypass: false,
+            clipped: false,
             pitch: None,
             source,
             rate,
@@ -31,7 +38,15 @@ impl Form {
             tone.inserts.push(pitch.signal());
             doc.tracks.push(tone);
         }
-        Command::Time(self.fit).job()
+        self.preview_job()
+    }
+    fn preview_job(&self) -> AudioSuite {
+        Command::Time(if self.bypass {
+            TimeFit::new(self.frames())
+        } else {
+            self.fit
+        })
+        .job()
     }
     fn frames(&self) -> u64 {
         self.source.end - self.source.start
@@ -132,6 +147,10 @@ impl Form {
         ui.end_row();
     }
     fn controls(&mut self, ui: &mut egui::Ui, doc: &Session, bars: &rulers::Bars<'_>) {
+        if let Treatment::Shift(settings) = self.fit.treatment {
+            self.shift(ui, bars, settings);
+            return;
+        }
         let source = self.frames();
         if let Some(pitch) = &mut self.pitch {
             pitch.show(ui, source, &mut self.fit);
@@ -175,6 +194,14 @@ impl Form {
     }
 }
 impl Studio {
+    pub(super) fn open_time_shift(&mut self) -> Result<()> {
+        self.open_time_fit(false)?;
+        if let Some(form) = &mut self.suites.duration {
+            form.fit.treatment = Treatment::Shift(Shift::default());
+            form.fit.min_pitch = 40;
+        }
+        Ok(())
+    }
     pub(super) fn open_time_fit(&mut self, pitch: bool) -> Result<()> {
         let target = self.audiosuite_target()?;
         if target.range.is_empty() {
@@ -204,6 +231,8 @@ impl Studio {
         let valid = current.as_ref() == Some(&form.source) && form.rate == doc.sample_rate;
         let mut reload = false;
         let mut preview = false;
+        let was_dry = form.bypass;
+        let shift = matches!(form.fit.treatment, Treatment::Shift(_));
         let active = self.suites.preview.as_ref().filter(|p| p.owner == form.id);
         egui::Window::new(form.fit.title())
             .open(&mut keep)
@@ -216,6 +245,22 @@ impl Studio {
                     return;
                 }
                 form.controls(ui, doc, &rulers::Bars::new(doc, &self.score));
+                if shift {
+                    let peak = active.map_or(0., |p| p.levels[0].max(p.levels[1]));
+                    form.clipped |= peak >= 1.;
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut form.bypass, "Bypass preview");
+                        let db = 20. * peak.max(1e-5).log10();
+                        ui.add(
+                            egui::ProgressBar::new(((db + 60.) / 60.).clamp(0., 1.))
+                                .desired_width(125.)
+                                .text(format!("{db:.1} dBFS")),
+                        );
+                        if form.clipped && ui.button("Clip · clear").clicked() {
+                            form.clipped = false;
+                        }
+                    });
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
                     preview = ui
@@ -230,11 +275,11 @@ impl Studio {
                     }
                 });
             });
-        let job = Command::Time(form.fit).job();
+        let job = form.preview_job();
         if let Some(playing) = active {
             if preview || press.is_some() || !keep || !valid || playing.job != job {
                 self.quiet_audiosuite();
-                preview = false;
+                preview = was_dry != form.bypass && press.is_none();
             } else if let Some(pitch) = &form.pitch
                 && let Some(play) = &playing.play
             {
@@ -247,7 +292,12 @@ impl Studio {
             }
         }
         if reload {
-            if let Err(e) = self.open_time_fit(form.pitch.is_some()) {
+            let result = if shift {
+                self.open_time_shift()
+            } else {
+                self.open_time_fit(form.pitch.is_some())
+            };
+            if let Err(e) = result {
                 self.status = format!("Error · {e}")
             } else {
                 return;
@@ -275,6 +325,32 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn time_shift_changes_units_and_preview_without_changing_the_print() {
+        let doc: Session =
+            serde_json::from_str(r#"{"version":1,"sample_rate":48000,"tracks":[]}"#).unwrap();
+        let studio = Studio::default();
+        let ctx = egui::Context::default();
+        let mut form = Form::new(2400..50400, 48000, 120.);
+        form.fit.treatment = Treatment::Shift(Shift::default());
+        form.by_ratio(100. / 100.1);
+        let exact = form.fit;
+        assert_eq!(exact.frames, 47952);
+        for (unit, _) in rulers::Units::ALL {
+            form.units = unit;
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    form.controls(ui, &doc, &rulers::Bars::new(&doc, &studio.score))
+                });
+            });
+            assert_eq!(form.fit, exact, "{unit:?}");
+        }
+        form.bypass = true;
+        assert_eq!(form.preview_job(), Command::Time(TimeFit::new(48000)).job());
+        assert_eq!(form.fit, exact);
+        form.bypass = false;
+        assert_eq!(form.preview_job(), Command::Time(exact).job());
+    }
     #[test]
     fn time_fit_reciprocal_edits_do_not_quantize_to_whole_seconds() {
         let mut form = Form::new(700..48700, 48000, 120.);

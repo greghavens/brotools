@@ -439,6 +439,12 @@ impl Studio {
                 self.status = format!("Error · {e}");
             }
         }
+        if ui.button("Time Shift…").clicked() {
+            ui.close();
+            if let Err(e) = self.open_time_shift() {
+                self.status = format!("Error · {e}");
+            }
+        }
         if ui.button("Pitch Shift Legacy…").clicked() {
             ui.close();
             if let Err(e) = self.open_time_fit(true) {

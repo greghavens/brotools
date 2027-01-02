@@ -1,5 +1,7 @@
 //! Prints a plug-in into new files. Sources are only ever read, and the work
 //! happens on a copy of the session away from the audio callback.
+mod shift;
+pub use shift::Shift;
 mod time;
 use super::*;
 use automation::Curve;
@@ -283,6 +285,7 @@ struct Room {
 }
 
 struct Work<'a> {
+    timing: shift::Analysis,
     measuring: Option<Levels>,
     linked: Option<Levels>,
     job: &'a AudioSuite,
@@ -301,6 +304,15 @@ struct Work<'a> {
 }
 
 impl AudioSuite {
+    fn linked_shift(&self) -> Option<Shift> {
+        match self.pass {
+            Pass::Offline(Command::Time(TimeFit {
+                treatment: Treatment::Shift(shift),
+                ..
+            })) if shift.linked => Some(shift),
+            _ => None,
+        }
+    }
     pub fn new(plugin: &str) -> Self {
         Self {
             insert: Insert::fresh(plugin),
@@ -404,7 +416,10 @@ impl AudioSuite {
             from: 0.,
             size: 1.,
         };
-        let share = if matches!(
+        let share = if lanes.len() > 1 && self.linked_shift().is_some() {
+            work.measure(&lanes, &share.part(0, 2))?;
+            share.part(1, 2)
+        } else if matches!(
             self.pass,
             Pass::Offline(Command::Normalize { linked: true, .. })
         ) {
@@ -551,8 +566,15 @@ impl AudioSuite {
             for (n, &(track, _)) in sides.iter().enumerate() {
                 one.tracks[track].clips = input(n).collect();
             }
+            let mut tracks = sides.iter().map(|t| t.0).collect();
+            if self.linked_shift().is_some() {
+                tracks = doc.linked(target.tracks.iter().copied());
+                for &t in &tracks {
+                    one.tracks[t].clips = work.heard(t)?;
+                }
+            }
             let lone = Target {
-                tracks: sides.iter().map(|t| t.0).collect(),
+                tracks,
                 range: span.clone(),
                 clip: None,
             };
@@ -791,6 +813,7 @@ impl<'a> Work<'a> {
             ring = (rack.tail() * f64::from(doc.sample_rate)).ceil() as u64;
         }
         Ok(Self {
+            timing: Default::default(),
             measuring: None,
             linked: None,
             job,
@@ -1241,6 +1264,16 @@ impl<'a> Work<'a> {
         };
         if let Some(levels) = &mut self.measuring {
             let stereo = matches!(lane, Lane::Pair(_)) || matches!(lane, Lane::Whole(_)) && wide;
+            if let Some(shift) = self.job.linked_shift() {
+                self.timing.include(
+                    &sound,
+                    stereo,
+                    shift,
+                    self.doc.sample_rate,
+                    share.progress.watch(),
+                )?;
+                return Ok(vec![]);
+            }
             for frame in sound {
                 levels.add(frame[0]);
                 if stereo {
@@ -1338,7 +1371,12 @@ impl<'a> Work<'a> {
         if let Pass::Offline(command) = self.job.pass {
             if self.measuring.is_none() {
                 if let Command::Time(fit) = command {
-                    audio = fit.process(audio, self.doc.sample_rate, share.progress)?;
+                    audio = fit.process(
+                        audio,
+                        self.doc.sample_rate,
+                        share.progress,
+                        &mut self.timing,
+                    )?;
                 } else {
                     command.apply(&mut audio, self.linked);
                 }

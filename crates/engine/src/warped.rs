@@ -325,8 +325,17 @@ impl Sounds {
         rate: u32,
         hop: usize,
         reach: i64,
+        anchors: &[usize],
     ) -> Self {
-        let map = Map(vec![(0, 0), (audio.len() as i64, length as i64)]);
+        let mut points = vec![(0, 0)];
+        for &at in anchors {
+            let dest = (at as f64 * length as f64 / audio.len() as f64).round() as i64;
+            if dest < length as i64 && dest > points.last().unwrap().1 {
+                points.push((at as i64, dest));
+            }
+        }
+        points.push((audio.len() as i64, length as i64));
+        let map = Map(points);
         let mut sum = 0.;
         let mut side = [0.; 2];
         for &[l, r] in &audio {
@@ -341,7 +350,7 @@ impl Sounds {
             out.cuts.guide = guide;
             out.cuts.off = Some(reach);
             for part in &mut out.cuts.parts {
-                let part = Arc::get_mut(part).expect("one private stretch interval");
+                let part = Arc::get_mut(part).expect("private stretch interval");
                 part.count = (part.long.max(1) as usize).div_ceil(hop.max(8)) as i64;
             }
         }
@@ -358,8 +367,9 @@ impl Sounds {
             Some(envelope) => envelope.read(range, self.length, fetch),
         }
     }
-    /// All of each of them.
-    pub fn whole(&self, watch: &Watch) -> Result<Vec<Vec<Frame>>> {
+    /// Finish every correlation search before changing the input of a
+    /// multi-channel offline render.
+    fn locate(&self, watch: &Watch) -> Result<()> {
         let parts = self.cuts.map.0.windows(2).zip(&self.cuts.parts);
         let parts = parts.filter(|(m, _)| self.cuts.off.is_some() && !Map::straight(m));
         // Where there are fewer grains, none is searched for.
@@ -378,6 +388,23 @@ impl Sounds {
             })?;
             done += part.count;
         }
+        Ok(())
+    }
+    /// Reuse only completed positions. Each channel reads its own waveform.
+    pub fn next_lane(&mut self, audio: Vec<Frame>, watch: &Watch) -> Result<Vec<Frame>> {
+        self.locate(watch)?;
+        self.cuts.sides[0] = Media::held(Arc::new(audio));
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.length)?;
+        for from in (0..self.length).step_by(16384) {
+            watch.go_on()?;
+            out.extend(self.read(0, from..(from + 16384).min(self.length))?);
+        }
+        Ok(out)
+    }
+    /// All of each of them.
+    pub fn whole(&self, watch: &Watch) -> Result<Vec<Vec<Frame>>> {
+        self.locate(watch)?;
         const BLOCK: usize = 1 << 14;
         let one = |own: usize| {
             let mut out = Vec::with_capacity(self.length);
