@@ -1569,7 +1569,7 @@ impl Studio {
                     ed.scrub = Some(active.clone());
                     audition = Some(active);
                 }
-                let line = Stroke::new(1., C::from_rgb(254, 60, 60));
+                let line = Stroke::new(1_f32, C::from_rgb(254, 60, 60));
                 ui.painter_at(notes).vline(pos.x, notes.y_range(), line);
             } else if ed.scrub.take().is_some() {
                 audition = Some(vec![]);
@@ -1583,12 +1583,12 @@ impl Studio {
         let (play, line) = if center {
             (
                 x(bars.tick(self.cursor)),
-                Stroke::new(1., self.midi_playhead_ink()),
+                Stroke::new(1_f32, self.midi_playhead_ink()),
             )
         } else {
             (
                 x(self.editors.insertion(self.shown_place(), &bars)),
-                Stroke::new(1., C::WHITE),
+                Stroke::new(1_f32, C::WHITE),
             )
         };
         ui.painter_at(below).vline(play, below.y_range(), line);
