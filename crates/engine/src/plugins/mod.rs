@@ -1288,12 +1288,13 @@ impl Rack {
                 // bypass and its fade the remaining dry signal takes the same
                 // path as a route to a stereo Aux, ahead of the reverb.
                 for &i in &group[1..] {
-                    if let Some(matrix) = racks[i].fold_into_front {
-                        for j in 0..count {
-                            let sides = std::mem::take(&mut buffers[i][j]);
-                            let [l, r] = crate::pan::place(sides, matrix);
-                            buffers[group[0]][j][0] += l;
-                            buffers[group[0]][j][1] += r;
+                    if let Some(matrix) = racks[i].fold_into_front
+                        && let Ok([front, pair]) = buffers.get_disjoint_mut([group[0], i])
+                    {
+                        for (output, input) in front[..count].iter_mut().zip(pair) {
+                            let [l, r] = crate::pan::place(std::mem::take(input), matrix);
+                            output[0] += l;
+                            output[1] += r;
                         }
                     }
                 }
