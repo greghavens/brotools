@@ -84,6 +84,26 @@ fn near(got: f32, want: f32, tolerance: f32) {
 }
 
 #[test]
+fn trim_polarity_cancels_at_unity_and_mute_silences_either_sign() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tone = sine(997., 0.25).take(2049).collect::<Vec<_>>();
+    let (path, mut doc) = session(dir.path(), vec![("Dry", tone.clone()), ("Copy", tone)])?;
+    let both = play(&doc, &path, 2049, 257)?;
+    assert!(both.iter().any(|x| x[0].abs() > 0.4));
+    for (invert, mute, scale) in [(1., 0., 0.), (1., 1., 0.5), (0., 1., 0.5), (0., 0., 1.)] {
+        doc.tracks[1].inserts = vec![with(
+            "trim",
+            &[("gain", 0.), ("invert", invert), ("mute", mute)],
+        )];
+        let out = play(&doc, &path, 2049, 131)?;
+        for (mixed, dry) in out.iter().zip(&both) {
+            assert_eq!(*mixed, dry.map(|v| v * scale));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn equalizer_and_trim_levels() -> Result<()> {
     let peak = || with("eq1", &[("type", 4.), ("gain", 12.)]);
     near(response(peak(), 1000., -20.)?, -8., 0.05);
