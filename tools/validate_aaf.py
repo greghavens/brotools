@@ -91,6 +91,8 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
     source = root / "Session.AAF"
     with aaf2.open(str(source), "w") as f:
         comp = f.create.CompositionMob("Test")
+        if issue in ("orphan", "orphan_subclip"):
+            comp.usage = "Usage_LowerLevel" if issue == "orphan" else "Usage_SubClip"
         f.content.mobs.append(comp)
         master = f.create.MasterMob("Voice")
         f.content.mobs.append(master)
@@ -337,6 +339,7 @@ class RoundTrip(unittest.TestCase):
             ("align", "descriptor"), ("byte_rate", "descriptor"),
             ("channels", "channel selection"), ("collision", "ambiguous original"),
             ("range", "exceeds source slot"), ("duration", "duration mismatch"),
+            ("orphan", "top-level timeline"), ("orphan_subclip", "top-level timeline"),
             ("multiple", "multiple AAF audio compositions"),
             ("disconnected", "disconnected timeline"), ("two_roots", "multiple AAF"),
             ("nested_cycle", "cyclic AAF"), ("nested_sequence", "nested AAF"),
