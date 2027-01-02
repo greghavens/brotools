@@ -1040,6 +1040,11 @@ fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Resul
     let host = desk.opened(&plugs, 0);
     desk.studio.run(Action::Play)?;
     desk.until("half-level backing", |s| s.cursor > 8192);
+    let mut append = desk.studio.doc.clone().unwrap();
+    append.tracks[0].inserts.push(Insert::new("trim"));
+    assert!(desk.studio.hosted_append(&append).is_some());
+    append.tracks[0].inserts[1] = Insert::new("drums");
+    assert!(desk.studio.hosted_append(&append).is_none());
     let old = desk.studio.playback.as_ref().unwrap().ctrl.clone();
     let first = host.statuses()[0].clone();
     let delay = brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
@@ -1083,6 +1088,7 @@ fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Resul
         thread::sleep(Duration::from_millis(6));
     }
     assert_eq!(new.reached() as usize, start + heard + delay);
+    eprintln!("Verified {heard} consecutive stereo frames across the hosted handoff");
     assert_eq!(clients[1].missed(), 0);
     // The UI usually sweeps the finished renderer from poll_ears.
     desk.studio.open_out(RATE)?.sweep();
@@ -1102,6 +1108,9 @@ fn shared_hosts_keep_their_instances_and_transport_through_edits() -> Result<()>
     desk.until("both hosted inserts playing", |s| {
         s.cursor > 4096 && !first.statuses().is_empty() && !second.statuses().is_empty()
     });
+    let mut append = desk.studio.doc.clone().unwrap();
+    append.tracks[0].inserts.push(Insert::new("trim"));
+    assert!(desk.studio.hosted_append(&append).is_none());
     for edit in [
         Change::Add("trim"),
         Change::Swap(0, 1),
