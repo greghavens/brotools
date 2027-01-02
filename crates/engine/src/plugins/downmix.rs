@@ -127,6 +127,14 @@ impl Plan {
             watch.go_on()?;
             let reader = open_audio(&base.join(path))?;
             let spec = reader.spec();
+            // Read interleaved samples in file order. The explicit plan is
+            // authoritative even for WAVEFORMATEXTENSIBLE speaker masks.
+            match (spec.sample_format, spec.bits_per_sample) {
+                (hound::SampleFormat::Float, 32) | (hound::SampleFormat::Int, 8 | 16 | 24 | 32) => {
+                    ()
+                }
+                _ => return Err("expected 8/16/24/32-bit PCM or 32-bit float samples".into()),
+            }
             let timing = (spec.sample_rate, reader.duration());
             if usize::from(spec.channels) != width
                 || !(1..=1_920_000).contains(&timing.0)
