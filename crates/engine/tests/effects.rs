@@ -451,6 +451,43 @@ fn lofi_noise_follows_input_level_and_is_silent_at_rest() -> Result<()> {
     Ok(())
 }
 #[test]
+fn time_adjuster_keeps_each_side_and_reports_no_compensable_delay() -> Result<()> {
+    let values = [
+        ("delay", 7.),
+        ("gain", -6.),
+        ("invert", 1.),
+        ("split", 1.),
+        ("r_delay", 8192.),
+        ("r_gain", 6.),
+    ];
+    let mut bench = Bench::new(&click(100, 9600), with("adjuster", &values))?;
+    let path = bench.dir.path().join("saved.brotools");
+    bench.doc.save_new(&path)?;
+    bench.doc = Session::load(&path)?;
+    let mut player = bench.doc.prepare(&path)?;
+    assert_eq!(player.latency(), 0);
+    assert_eq!(player.tail(), 8192);
+    let out = bench.play(9600, 67)?;
+    assert_eq!(out, bench.play(9600, 512)?);
+    for (n, sample) in out.iter().enumerate() {
+        let l = if n == 107 { -10f64.powf(-0.3) } else { 0. };
+        let r = if n == 8292 { 10f64.powf(0.3) } else { 0. };
+        near(sample[0].into(), l, 1e-6);
+        near(sample[1].into(), r, 1e-6);
+    }
+    let split = spec("adjuster")
+        .unwrap()
+        .params
+        .iter()
+        .find(|p| p.id == "split")
+        .unwrap();
+    bench.doc.tracks[0].inserts[0].set(split, 0.);
+    assert!(bench.play(9600, 113)?.iter().all(|x| x[0] == x[1]));
+    bench.doc.tracks[0].inserts[0].set(split, 1.);
+    assert_eq!(bench.play(9600, 91)?, out);
+    Ok(())
+}
+#[test]
 fn tools_do_exactly_what_they_say() -> Result<()> {
     let set = [("delay", 777.), ("gain", -6.), ("invert", 1.)];
     let bench = Bench::new(&click(100, 4800), with("adjuster", &set))?;
@@ -459,6 +496,7 @@ fn tools_do_exactly_what_they_say() -> Result<()> {
     let out = bench.play(4800, 64)?;
     assert_eq!(first(&out, 1e-6), Some(877));
     near(out[877][0].into(), -(10f64.powf(-0.3)), 1e-6);
+    assert!(out.iter().all(|f| f[0] == f[1]));
     let silent = vec![0f32; 48_000];
     let tone = |wave, reference| {
         let set = [("freq", 1000.), ("wave", wave), ("reference", reference)];
