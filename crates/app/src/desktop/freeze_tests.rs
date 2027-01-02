@@ -835,8 +835,14 @@ fn audio_to_midi_dialog_preserves_sources_and_undo() -> Result<()> {
     w.studio.action(Action::Undo(false));
     assert_eq!(doc(&w), &before);
 
-    w.studio.selection = Some((0, 0));
-    w.studio.ask_copy_midi();
+    w.frame(vec![]);
+    w.frame(vec![]);
+    w.hit(w.at(0.15, 0, 0.5), egui::PointerButton::Secondary);
+    w.frame(vec![]);
+    let copy = w
+        .word(board::COPY_MIDI)
+        .ok_or("no clip context menu after release")?;
+    w.hit(copy + vec2(5., 5.), egui::PointerButton::Primary);
     assert!(matches!(
         w.studio.board.dialog,
         Some(board::Dialog::CopyMidi(..))
