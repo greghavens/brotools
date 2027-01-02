@@ -182,6 +182,7 @@ fn a_held_note_joins_once_then_releases_on_time() -> Result<()> {
     let (mut desk, plugs) = playing()?;
     let before = desk.studio.playback.as_ref().unwrap().ctrl.clone();
     insert(&mut desk, "test/keys")?;
+    let from = before.reached();
     let mut joining = Vec::new();
     let since = Instant::now();
     while !joining.ends_with(&[0.25; 256]) {
@@ -211,6 +212,10 @@ fn a_held_note_joins_once_then_releases_on_time() -> Result<()> {
     // hosted pipeline fills would leave a hole in the held key.
     eprintln!("Held-key handoff longest silence {silent} frames");
     assert!(silent <= 2, "silent for {silent} frames");
+    let heard = desk.studio.playback.as_ref().unwrap().ctrl.reached()
+        - (brotools_hosting::LEAD * BLOCK) as u64;
+    assert_eq!(heard, from + joining.len() as u64);
+    assert!(!desk.studio.rack.editing_chain);
     assert!(samples(&mut desk, 8).iter().all(|x| *x == 0.25));
     // A seek into a held key must chase it. Measure both edges of the
     // second note and the blank interval between these notes in samples.
@@ -243,6 +248,25 @@ fn a_held_note_joins_once_then_releases_on_time() -> Result<()> {
     assert!(samples(&mut desk, 24).iter().all(|x| *x == 0.));
     Ok(())
 }
+#[test]
+fn seeking_during_instrument_warmup_discards_the_first_held_key() -> Result<()> {
+    use std::sync::atomic::Ordering::Acquire;
+    let (mut desk, plugs) = playing()?;
+    insert(&mut desk, "test/keys")?;
+    desk.opened(&plugs, 0);
+    let pending = desk.studio.playback.as_ref().unwrap().ctrl.clone();
+    let _ = samples(&mut desk, 2);
+    assert!(!pending.begun.load(Acquire));
+    let past = desk.studio.score.frame_at_tick(2112)? + 5000;
+    desk.studio.run(Action::Seek(past))?;
+    let after = samples(&mut desk, 24);
+    assert!(pending.begun.load(Acquire) && pending.reached() > past);
+    assert!(after.ends_with(&[0.; 2048]));
+    desk.studio.run(Action::Seek(24000))?;
+    assert!(samples(&mut desk, 24).ends_with(&[0.25; 256]));
+    Ok(())
+}
+
 #[test]
 fn missing_and_cancelled_instruments_never_restart_playback() -> Result<()> {
     for missing in ["test/missing", "test/audio"] {
