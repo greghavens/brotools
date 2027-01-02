@@ -337,22 +337,36 @@ impl Original {
             ..Self::new(path, raw, None, project)
         }
     }
+    /// A clip and its hidden notes travel together. Locks and group membership
+    /// must never be bypassed by moving the complete performance to another row.
+    fn exchangeable(t: &brotools_engine::Track) -> bool {
+        t.frozen.is_none()
+            && t.midi.is_some()
+            && !t.props.sheet_rules
+            && t.props.notes_end.is_none()
+            && t.clips.iter().all(|c| {
+                c.holds_notes()
+                    && !c.props.lock.edit
+                    && !c.props.lock.time
+                    && c.props.groups.is_empty()
+                    && c.props.ungrouped.is_empty()
+            })
+    }
+
     /// Resolve candidates only on request. Switching checks event compatibility again.
     pub fn instrument_choices(&self, doc: &Session, at: usize) -> Result<Vec<usize>> {
         let mut rows = std::collections::BTreeMap::new();
         for (i, t) in doc.tracks.iter().enumerate() {
             if let Some(origin) = t.origin {
-                let row = (t.frozen.is_none()
-                    && t.midi.is_some()
-                    && t.clips.is_empty()
-                    && !t.props.note_clips)
-                    .then_some(i);
+                let row = Self::exchangeable(t).then_some(i);
                 rows.entry(origin).and_modify(|v| *v = None).or_insert(row);
             }
         }
         let mut choices = Vec::new();
         for (main, alt) in super::playlists::instrument_pairs(&self.raw)? {
-            if let (Some(Some(a)), Some(Some(b))) = (rows.get(&main), rows.get(&alt)) {
+            if let (Some(Some(a)), Some(Some(b))) = (rows.get(&main), rows.get(&alt))
+                && doc.tracks[*a].props.note_clips == doc.tracks[*b].props.note_clips
+            {
                 if *a == at {
                     choices.push(*b);
                 } else if *b == at {
@@ -368,10 +382,7 @@ impl Original {
         let origin = |i: usize| -> Result<u64> {
             let t = doc.tracks.get(i).ok_or("missing instrument")?;
             let id = t.origin.ok_or("not an imported instrument")?;
-            if t.frozen.is_some()
-                || t.midi.is_none()
-                || !t.clips.is_empty()
-                || t.props.note_clips
+            if !Self::exchangeable(t)
                 || doc
                     .tracks
                     .iter()
@@ -380,18 +391,17 @@ impl Original {
                     != 1
             {
                 return Err(
-                    "select two unique unfrozen instrument rows without MIDI clip edits".into(),
+                    "select unique unfrozen instrument rows with unlocked, ungrouped MIDI clips and standard track ends".into(),
                 );
             }
             Ok(id)
         };
         super::playlists::instrument_pair(&self.raw, origin(a)?, origin(b)?)?;
-        let [first, second] = doc
-            .tracks
-            .get_disjoint_mut([a, b])
-            .map_err(|_| "select two different tracks")?;
-        let first = first.midi.as_mut().ok_or("missing MIDI")?;
-        let second = second.midi.as_mut().ok_or("missing MIDI")?;
+        if doc.tracks[a].props.note_clips != doc.tracks[b].props.note_clips {
+            return Err("show the same MIDI view on both instrument rows".into());
+        }
+        let first = doc.tracks[a].midi.as_ref().ok_or("missing MIDI")?;
+        let second = doc.tracks[b].midi.as_ref().ok_or("missing MIDI")?;
         if first.ppq != second.ppq || first.format != second.format {
             return Err("the MIDI clocks differ".into());
         }
@@ -425,10 +435,44 @@ impl Original {
             events.push(end);
             Ok(Arc::new(events))
         };
-        let left = combine(first, second)?;
-        let right = combine(second, first)?;
-        first.events = left;
-        second.events = right;
+        let exchange = |next: &mut Session| -> Result<()> {
+            let [first, second] = next
+                .tracks
+                .get_disjoint_mut([a, b])
+                .map_err(|_| "select two different tracks")?;
+            let left = first.midi.as_mut().ok_or("missing MIDI")?;
+            let right = second.midi.as_mut().ok_or("missing MIDI")?;
+            let events = (combine(left, right)?, combine(right, left)?);
+            (left.events, right.events) = events;
+            std::mem::swap(&mut first.clips, &mut second.clips);
+            Ok(())
+        };
+        if [a, b]
+            .iter()
+            .all(|&i| doc.tracks[i].clips.is_empty() && !doc.tracks[i].props.note_clips)
+        {
+            return exchange(doc);
+        }
+        // The new sheet can have different event indices because conductor
+        // metadata stays on its track. Settle them before publication, and
+        // verify that the inverse restores every item, even outside a trim.
+        let switched = |before: &Session| -> Result<Session> {
+            let mut next = before.clone();
+            exchange(&mut next)?;
+            let sheets = [a, b].map(|i| next.tracks[i].midi.clone());
+            next.settle_note_clips(Some(before))?;
+            if [a, b].map(|i| next.tracks[i].midi.clone()) != sheets {
+                return Err("MIDI clip edits would change the exchanged events".into());
+            }
+            Ok(next)
+        };
+        let next = switched(doc)?;
+        if switched(&next)? != *doc {
+            return Err(
+                "MIDI clip edits cannot be exchanged without changing their contents".into(),
+            );
+        }
+        *doc = next;
         Ok(())
     }
 
