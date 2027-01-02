@@ -80,6 +80,18 @@ impl MasterMeter {
         }
     }
 
+    fn disconnected_status(&self) -> &'static str {
+        if self
+            .history
+            .iter()
+            .any(|h| !h.events.is_empty() || h.peak != [0.; 2] || h.lights.contains(&true))
+        {
+            "Output closed · showing history"
+        } else {
+            "Waiting for the master output"
+        }
+    }
+
     fn read(&mut self, meter: &mut Meter) {
         self.factor = meter.factor();
         for (to, trace) in self
@@ -278,7 +290,7 @@ impl MasterMeter {
                 ui.label("Output closed · showing history");
             }
         } else {
-            ui.label("Waiting for the master output");
+            ui.label(self.disconnected_status());
         }
         ui.separator();
         for (title, history) in ["Sample", "Oversampled"].into_iter().zip(&mut self.history) {
@@ -317,7 +329,12 @@ impl Studio {
         if let Some(view) = panel.worker.as_ref().map(|w| w.display.clone())
             && let Ok(mut meter) = view.try_lock()
         {
+            assert_eq!(panel.disconnected_status(), "Waiting for the master output");
             panel.read(&mut meter);
+            assert_eq!(
+                panel.disconnected_status(),
+                "Output closed · showing history"
+            );
         }
         ctx.request_repaint_after(Duration::from_millis(40));
         let shell = window::Shell {
