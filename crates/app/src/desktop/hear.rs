@@ -769,6 +769,14 @@ impl Studio {
         }
         sent
     }
+    pub(super) fn connect_master_meter(&mut self) {
+        if let Some((route, out)) = &mut self.ears.out {
+            self.master_meter.bind(&mut out.meter, route.rate);
+        } else if !self.master_meter.open {
+            self.master_meter.worker = None;
+        }
+    }
+
     /// The output as now set up. One that is open already stays as it is.
     ///
     /// Without the chosen device the system's default plays, and goes on to until
@@ -800,6 +808,7 @@ impl Studio {
         }
         // The callback knows of it before it gets anything that plays.
         self.reserve_code()?;
+        self.connect_master_meter();
         Ok(&mut self.ears.out.as_mut().ok_or("no output")?.1)
     }
     /// Something is about to play or record that has nothing to do with what played
@@ -968,6 +977,7 @@ impl Studio {
         if let Err(e) = self.tune(&list, ready, &on) {
             self.status = unmixed(&*e);
         }
+        self.connect_master_meter();
         let (Some((_, ear)), Some((_, out))) = (&mut self.ears.ear, &mut self.ears.out) else {
             return Err("no input".into());
         };
