@@ -173,6 +173,27 @@ fn declared_files_share_the_scan_budget() -> brotools_hosting::Result<()> {
     assert!(index.locations(&mut visits, &mut files).is_empty());
     Ok(())
 }
+#[cfg(unix)]
+#[test]
+fn replaced_preset_names_are_skipped() -> brotools_hosting::Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("bank");
+    let file = dir.path().join("voice.gain");
+    let saved = dir.path().join("saved");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(&file, [])?;
+    let name = CString::new(file.to_str().unwrap())?;
+    assert!(entries(&folder).is_some());
+    assert!(location(Some(&name)).is_some());
+    std::fs::rename(&folder, &saved)?;
+    symlink(saved, &folder)?;
+    std::fs::rename(&file, dir.path().join("other.gain"))?;
+    symlink("other.gain", file)?;
+    assert!(entries(&folder).is_none());
+    assert!(location(Some(&name)).is_none());
+    Ok(())
+}
 // CLAP receives a name, not an open file. Recheck for replacement before
 // each call. The provider still controls when it opens that name.
 fn location(path: Option<&CStr>) -> Option<Location<'_>> {
