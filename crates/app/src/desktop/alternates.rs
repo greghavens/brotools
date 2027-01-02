@@ -9,6 +9,7 @@ pub(super) struct Matches {
 
 struct Dialog {
     target: (usize, usize),
+    member: Option<String>,
     revision: u64,
     rows: Vec<String>,
     selected: Option<usize>,
@@ -21,8 +22,19 @@ impl Matches {
 }
 
 impl Studio {
+    fn alternate_target(&self) -> Result<(usize, usize)> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
+        let target = self.selection.ok_or("select a clip")?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        if self.ranged() || self.work()?.clips != doc.whole_clips(&[target].into())? {
+            return Err("select a whole clip without additional edit tracks".into());
+        }
+        Ok(target)
+    }
     fn list_alternates(&self, rules: MatchCriteria) -> Result<Dialog> {
-        let target = self.one_guide()?;
+        let target = self.alternate_target()?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let found = doc.matching_alternates(target, rules)?;
         let rows = found
@@ -42,7 +54,17 @@ impl Studio {
                 )
             })
             .collect();
+        let guide = &doc.tracks[target.0].clips[target.1];
+        let member = (!guide.props.groups.is_empty()).then(|| {
+            format!(
+                "{} on {} at sample {}",
+                guide.listed_name(),
+                doc.tracks[target.0].name,
+                guide.start
+            )
+        });
         Ok(Dialog {
+            member,
             target,
             revision: self.edits,
             rows,
@@ -60,7 +82,9 @@ impl Studio {
     }
 
     fn choose_alternate(&mut self, dialog: &Dialog, index: usize) -> Result<()> {
-        if dialog.revision != self.edits || dialog.target != self.one_guide()? {
+        self.catch_up();
+        self.commit_pending_mix();
+        if dialog.revision != self.edits || dialog.target != self.alternate_target()? {
             return Err("the selected clip changed. Search again".into());
         }
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -69,6 +93,21 @@ impl Studio {
         let found = doc.matching_alternates(dialog.target, self.preferences.match_rules)?;
         let choice = found.get(index).ok_or("choose a matching take")?;
         let next = choice.replacement(&self.path)?;
+        if !guide.props.groups.is_empty() {
+            // matching_alternates has checked all members. A replacement has
+            // the same extent and carries the group's rebased source anchors.
+            if guide.props.lock.edit || guide.props.lock.time {
+                return Err("unlock the selected clip".into());
+            }
+            let before = doc.clone();
+            let mut session = before.clone();
+            session.tracks[t].clips[c] = next;
+            self.refresh(session, self.path.clone(), self.pool.clone())?;
+            self.history.record(before);
+            self.pick_clip(t, c);
+            self.status = "Replaced group member with alternate take".into();
+            return Ok(());
+        }
         self.exchange_clip(
             dialog.target,
             &guide,
@@ -91,6 +130,9 @@ impl Studio {
         egui::Modal::new("matching-alternates".into()).show(ctx, |ui| {
             ui.set_width(510.);
             ui.heading("Match Alternates");
+            if let Some(name)=&dialog.member{
+                ui.label(format!("Replace only {name}. Group members require equal-length takes."));
+            }
             if let Some(saved) =
                 preferences::preset_files(ui, "Match Alternates", || rules, &mut self.status)
             {
@@ -184,5 +226,28 @@ fn choose_a_matching_take_and_undo() -> Result<()> {
     assert!(s.choose_alternate(&dialog, 0).is_err());
     s.run(Action::Undo(false))?;
     assert_eq!(s.doc.as_ref(), Some(&before));
+    let mut grouped = before.clone();
+    let original = grouped.tracks[0].clips[0].clone();
+    let mut neighbor = original.clone();
+    neighbor.start += original.frames;
+    grouped.tracks[0].clips.push(neighbor);
+    grouped.group_clips(&[0].into(), 0..original.frames * 2, Some("Scene"))?;
+    s.refresh(grouped.clone(), s.path.clone(), s.pool.clone())?;
+    s.pick_clip(0, 0);
+    let dialog = s.list_alternates(Default::default())?;
+    assert!(dialog.member.is_some());
+    assert_eq!(dialog.rows.len(), 1);
+    let steps = s.history.done();
+    s.choose_alternate(&dialog, 0)?;
+    let replaced = s.doc.as_ref().unwrap();
+    assert_eq!(
+        replaced.tracks[0].clips[0].media,
+        before.tracks[1].clips[0].media
+    );
+    assert_eq!(replaced.tracks[0].clips[1], grouped.tracks[0].clips[1]);
+    assert_eq!(replaced.whole_clips(&[(0, 0)].into())?.len(), 2);
+    assert_eq!(s.history.done(), steps + 1);
+    s.run(Action::Undo(false))?;
+    assert_eq!(s.doc.as_ref(), Some(&grouped));
     Ok(())
 }
