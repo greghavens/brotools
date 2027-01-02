@@ -961,16 +961,16 @@ def split_sides(tracks, sample_balance=False):
             name = track["name"] + suffix
             unique(name, names)
             side = 1 if channel else -1
-            gain = track["gain"]
+            # The native fader multiplies its automation. Keep that fader
+            # untouched and use only the active curve for each side's balance.
             if "gain_points" in track or sample_balance:
-                volume = track.get("gain_points", [dict(frame=0, gain=gain, step=True)])
+                volume = track.get("gain_points", [dict(frame=0, gain=1, step=True)])
                 points = side_levels(curve, volume, side, budget)
             else:
                 points = [dict(frame=p["frame"], step=p["step"],
-                               gain=gain * (1 + min(0, side * p["balance"]))) for p in curve]
+                               gain=1 + min(0, side * p["balance"])) for p in curve]
             clips = [dict(c, props=dict(channel=channel)) for c in track["clips"]]
-            out.append(dict(track, name=name, clips=clips, gain_points=points,
-                            gain=gain * (1 + min(0, side * track["balance"])), balance=side))
+            out.append(dict(track, name=name, clips=clips, gain_points=points, balance=side))
     require(len(out) <= MAX_TRACKS, "too many tracks after splitting balance")
     return out
 
