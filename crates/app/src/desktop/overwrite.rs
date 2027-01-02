@@ -14,7 +14,7 @@ pub(super) type Woven = BTreeMap<usize, (Clip, std::result::Result<(Clip, Made),
 /// Files of ours that go again, unless a clip got them.
 #[derive(Default)]
 pub(super) struct Made {
-    files: Vec<NewFile>,
+    pub(super) files: Vec<NewFile>,
     pub used: Cell<bool>,
     pub originals: Vec<NewFile>,
 }
