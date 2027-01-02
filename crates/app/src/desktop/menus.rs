@@ -141,6 +141,10 @@ impl Studio {
                     }
                 });
                 ui.menu_button("Export", |ui| {
+                    if ui.button("Down Mixer…").clicked() {
+                        ui.close();
+                        self.downmix = Some(Box::default());
+                    }
                     let export = egui::Button::new("PTX Session…");
                     if ui.add_enabled(open, export).clicked() {
                         ui.close();
