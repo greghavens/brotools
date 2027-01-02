@@ -340,17 +340,27 @@ fn video_lanes_keep_independent_edits_and_one_main_picture() -> Result<()> {
         w.studio.cut_video(Cut::Lane(1, Box::new(cut)));
     }
     assert!(tracks(&w).at(1920, 48000).is_some());
+    w.studio.cut_video(Cut::Offline);
+    assert!(tracks(&w).offline);
     let before = w.studio.doc.clone().unwrap();
     assert_eq!(
         serde_json::from_slice::<Session>(&serde_json::to_vec(&before)?)?,
         before
     );
     w.studio.cut_video(Cut::Main(1));
+    assert!(!tracks(&w).offline);
+    assert!(tracks(&w).lane(1).unwrap().offline);
     assert!(tracks(&w).at(1920, 48000).is_none());
     assert_eq!(tracks(&w).clips[0].start, 1920);
     assert!(tracks(&w).clips[0].muted);
     w.studio.action(Action::Undo(false));
     assert_eq!(w.studio.doc.as_ref(), Some(&before));
+    // Like pressing Online, explicitly making a track main resumes video.
+    for _ in 0..2 {
+        w.studio.cut_video(Cut::Main(1));
+        assert!(!tracks(&w).offline);
+    }
+    assert_eq!(tracks(&w).name, before.video.as_ref().unwrap().name);
     w.studio.videos.destination = Destination::Other(0);
     w.studio
         .take_video(Box::new(movie::open(&second)?), Place::Start, false);
