@@ -179,6 +179,7 @@ enum Operation {
     Commit { options: Commit, stereo: bool },
 }
 struct OffsetWarning {
+    inputs: Option<(usize, Vec<usize>)>,
     operation: Operation,
     buses: String,
     path: PathBuf,
@@ -485,7 +486,15 @@ impl Studio {
         if buses.is_empty() {
             return self.start_operation(operation);
         }
+        let inputs = match &operation {
+            Operation::Freeze(jobs) => match jobs.as_slice() {
+                [(bus, None)] => doc.freezable_bus_inputs(*bus).map(|inputs| (*bus, inputs)),
+                _ => None,
+            },
+            Operation::Commit { .. } => None,
+        };
         self.freezer.pending = Some(Box::new(OffsetWarning {
+            inputs,
             operation,
             buses: buses.join(", "),
             path: self.path.clone(),
@@ -500,6 +509,7 @@ impl Studio {
         };
         let mut cancel = ctx.input(|i| i.key_pressed(Button::Escape));
         let mut proceed = false;
+        let mut instead = false;
         let label = match warning.operation {
             Operation::Freeze(_) => "Freeze Anyway",
             Operation::Commit { .. } => "Commit Anyway",
@@ -510,6 +520,15 @@ impl Studio {
             ui.label(&warning.buses);
             let help="These buses mix paths with different track offsets. The printed audio may sound different just after seeking or when a loop repeats. Cancel to keep the buses live.";
             ui.label(help);
+            if let Some((_,inputs)) = &warning.inputs {
+                ui.separator();
+                ui.label("Keep the bus and its effects live by freezing these input tracks separately. Unfreeze them to edit their clips.");
+                egui::ScrollArea::vertical().max_height(96.).show(ui,|ui|{
+                    for &i in inputs {ui.label(&warning.session.tracks[i].name);}
+                });
+                instead = ui.button("Freeze Inputs Instead").clicked();
+                ui.separator();
+            }
             ui.horizontal(|ui| {
                 cancel |= ui.button("Cancel").clicked();
                 proceed = ui.button(label).clicked();
@@ -517,7 +536,7 @@ impl Studio {
         });
         if cancel {
             self.freezer.pending = None;
-        } else if proceed {
+        } else if proceed || instead {
             let Some(held) = self.freezer.pending.take() else {
                 return;
             };
@@ -530,7 +549,26 @@ impl Studio {
                 self.status = "Session or selection changed. Start the render again.".into();
                 return;
             }
-            if let Err(e) = self.start_operation(held.operation) {
+            let done = if instead {
+                let Some((bus, inputs)) = held.inputs else {
+                    return;
+                };
+                self.render("Freeze", move |doc, path, pool, reserved, watch| {
+                    // Input-only mode can change without a session revision.
+                    if doc.freezable_bus_inputs(bus).as_ref() != Some(&inputs) {
+                        return Err("Inputs changed. Start Freeze again.".into());
+                    }
+                    let jobs = inputs.into_iter().map(|i| (i, None)).collect::<Vec<_>>();
+                    let files = doc.freeze_tracks(path, pool, &jobs, reserved, watch)?;
+                    Ok(Committed {
+                        files,
+                        ..Default::default()
+                    })
+                })
+            } else {
+                self.start_operation(held.operation)
+            };
+            if let Err(e) = done {
                 self.status = format!("Error · {e}");
             }
         }
