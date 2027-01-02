@@ -1026,6 +1026,17 @@ fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Resul
     use crate::desktop::plugins::Change;
     use std::sync::atomic::Ordering::Acquire;
     let (mut desk, plugs) = Desk::hosting_long(&["test/half"])?;
+    desk.studio.arrange("Repeat reference audio", |doc| {
+        let clips = &mut doc.tracks[0].clips;
+        let first = clips[0].clone();
+        for n in 1..5 {
+            clips.push(brotools_engine::Clip {
+                start: n * first.frames,
+                ..first.clone()
+            });
+        }
+        Ok(())
+    })?;
     let host = desk.opened(&plugs, 0);
     desk.studio.run(Action::Play)?;
     desk.until("half-level backing", |s| s.cursor > 8192);
@@ -1042,6 +1053,7 @@ fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Resul
     let mut heard = 0;
     let mut joined = 0;
     while joined < 8 {
+        assert!(heard < 4 * RATE as usize, "replacement never started");
         let out = desk.rig.turn(
             |out, time, now| {
                 desk.ends
@@ -1054,7 +1066,7 @@ fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Resul
             |_, _, _| {},
         );
         for frame in out.chunks_exact(4) {
-            let expected = desk.music[start + heard];
+            let expected = desk.music[(start + heard) % desk.music.len()];
             assert!(
                 (frame[0] - expected[0] * 0.5).abs() < 1e-6
                     && (frame[1] - expected[1] * 0.5).abs() < 1e-6,
@@ -1072,7 +1084,9 @@ fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Resul
     }
     assert_eq!(new.reached() as usize, start + heard + delay);
     assert_eq!(clients[1].missed(), 0);
-    desk.until("old helper released", |_| host.statuses().len() == 1);
+    // The UI usually sweeps the finished renderer from poll_ears.
+    desk.studio.open_out(RATE)?.sweep();
+    assert_eq!(host.statuses().len(), 1);
     assert!(Arc::ptr_eq(&host.statuses()[0], &clients[1]));
     Ok(())
 }
