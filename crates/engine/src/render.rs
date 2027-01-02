@@ -597,7 +597,7 @@ impl Session {
         let exits = exits.collect::<Vec<_>>();
         // Read all the exits, even when only the front is expected to
         // remain. Never silently discard a signal from any other channel.
-        let printed = if job.front_only { 1 } else { pairs };
+        let printed = self.pairs_of(job);
         let mut tape = Tape {
             root,
             pairs: printed,
@@ -697,9 +697,12 @@ impl Session {
         }
         Ok((tape.done, lead))
     }
-    /// How many pairs of channels a track has.
-    pub(super) fn pairs_of(&self, track: usize) -> usize {
-        let wide = self.tracks[track].routing.wide;
+    /// How many pairs of channels this job writes.
+    pub(super) fn pairs_of(&self, job: &Job) -> usize {
+        let wide = self.tracks[job.track]
+            .routing
+            .wide
+            .filter(|_| !job.front_only);
         wide.map_or(1, |w| w.speakers().len() / 2)
     }
     /// Render tracks into new float files. None of them shows before all are
@@ -727,7 +730,7 @@ impl Session {
             for mut piece in pieces {
                 let (start, parts) = (piece.start, piece.parts.clone());
                 let more = std::mem::take(&mut piece.more);
-                let mode = match piece.wide || job.pan || !more.is_empty() {
+                let mode = match piece.wide || job.pan || job.front_only || !more.is_empty() {
                     true => Mode::Stereo,
                     false => Mode::Left,
                 };
@@ -742,13 +745,13 @@ impl Session {
         watch.reach(1.)?;
         let mut out = Rendered {
             clips: (jobs.iter().zip(leads))
-                .map(|(job, lead)| (vec![vec![]; self.pairs_of(job.track)], lead))
+                .map(|(job, lead)| (vec![vec![]; self.pairs_of(job)], lead))
                 .collect(),
             files: Vec::new(),
         };
         for ((n, k), file, sha256, start, parts) in ready {
             let track = &self.tracks[jobs[n].track];
-            let name = match track.routing.wide {
+            let name = match track.routing.wide.filter(|_| !jobs[n].front_only) {
                 Some(wide) => format!("{}-{suffix} {}", track.name, wide.pair_name(k)),
                 None => format!("{}-{suffix}", track.name),
             };
