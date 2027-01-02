@@ -209,6 +209,16 @@ fn a_session_becomes_a_new_ptx_session() {
     let loaded = open(&path, &Choices::default()).unwrap();
     let original = loaded.original.unwrap();
     let mut repeated = loaded.session;
+    assert_eq!(original.path(), path);
+    let mut mixed = repeated.clone();
+    for i in [0, 2] {
+        mixed.tracks[i].name = "Wide".into();
+    }
+    let refused = original.rewrite(&mixed).unwrap();
+    assert_eq!(refused.missing, ["Wide: name", "Wide: name"]);
+    assert!(refused.bytes == raw);
+    assert_eq!(original.path(), path);
+    assert!(fs::read(original.path()).unwrap() == raw);
     let owners = [0, 2].map(|i| repeated.tracks[i].origin.unwrap());
     assert_ne!(owners[0], owners[1]);
     repeated.tracks[2].name = repeated.tracks[0].name.clone();
@@ -242,6 +252,7 @@ fn a_session_becomes_a_new_ptx_session() {
         assert_eq!(row.mute, repeated.tracks[i].mute);
     }
     let restored = reopened.original.unwrap();
+    assert_eq!(restored.path(), shared);
     assert!(restored.rewrite(&again).unwrap().bytes == written.bytes);
     again.tracks[0].mute = true;
     again.tracks[2].name = "Other".into();
@@ -252,7 +263,9 @@ fn a_session_becomes_a_new_ptx_session() {
     assert!(edited.reopened.tracks[0].mute);
     assert_eq!(edited.reopened.tracks[2].name, "Other");
     assert_eq!(edited.reopened.tracks[2].clips, repeated.tracks[2].clips);
-    assert_eq!(fs::read(&path).unwrap(), raw);
+    assert_eq!(original.path(), path);
+    assert!(fs::read(original.path()).unwrap() == raw);
+    assert!(fs::read(restored.path()).unwrap() == written.bytes);
     // A duplicate does not get to take a later track's explicit name or output.
     let mut duplicate = now.clone();
     for (track, name) in duplicate.tracks.iter_mut().zip(["Lead", "Lead", "Lead 2"]) {
