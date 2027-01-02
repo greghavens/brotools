@@ -1154,6 +1154,10 @@ fn moving_trim_follows_its_own_slot_beside_another_processor() -> Result<()> {
     verify_hosted_pair(&[2, 1], 0, true, Peer::TwoTrims)?;
     verify_hosted_pair(&[1, 2], 0, true, Peer::TwoTrims)?;
     verify_hosted_pair(&[1, 2], 1, false, Peer::TwoTrimsSeek)?;
+    // A third, hosted-only path sets the full delay independently of
+    // the edited track and the automated peer.
+    verify_hosted_pair(&[1, 1, 2], 0, true, Peer::TwoTrims)?;
+    verify_hosted_pair(&[1, 1, 2], 1, false, Peer::TwoTrimsSeek)?;
     verify_hosted_pair(&[2, 1], 1, true, Peer::FixedAfter("balance"))?;
     verify_hosted_pair(&[1, 2], 1, false, Peer::FixedBeforeSeek("balance"))
 }
@@ -1242,11 +1246,20 @@ fn verify_hosted_pair(
                 ..first.clone()
             });
         }
-        if counts.len() == 2 {
+        if counts.len() == 3 {
+            let mut third = doc.tracks[0].clone();
+            third.name = "Longest".into();
+            third.gain = 0.25;
+            for clip in &mut third.clips {
+                clip.start += 2 * SHIFT as u64;
+            }
+            doc.tracks[2] = third;
+        }
+        if counts.len() >= 2 {
             // A different start and level distinguish the two timelines.
             let mut other = brotools_engine::Track::auxiliary("Parallel".into());
             other.routing.auxiliary = false;
-            other.clips = clips.clone();
+            other.clips = doc.tracks[0].clips.clone();
             other.gain = 0.5;
             for clip in &mut other.clips {
                 clip.start += SHIFT as u64;
@@ -1617,7 +1630,20 @@ fn verify_hosted_pair(
     let mut delayed = append.clone();
     delayed.tracks[target].inserts[count] = Insert::new("limiter");
     assert!(desk.studio.hosted_edit(&delayed).is_none());
-    if counts.len() == 2 {
+    if counts.len() == 3 {
+        for fault in ["route", "monitor", "another edit", "duplicate client"] {
+            let mut altered = append.clone();
+            let strip = &mut altered.tracks[2];
+            match fault {
+                "route" => strip.routing.output = Some("Bus".into()),
+                "monitor" => strip.props.input_only.0 = true,
+                "another edit" => strip.inserts.push(Insert::new("trim")),
+                _ => strip.inserts[0] = append.tracks[target].inserts[0].clone(),
+            }
+            assert!(desk.studio.hosted_edit(&altered).is_none(), "{fault}");
+        }
+    }
+    if counts.len() >= 2 {
         let other = 1 - target;
         let mut altered = append.clone();
         altered.tracks[other].inserts[0].bypass = true;
@@ -1638,7 +1664,9 @@ fn verify_hosted_pair(
         altered.compensate(false);
         assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
-        altered.tracks[2].inserts.push(Insert::new("trim"));
+        altered.tracks[counts.len()]
+            .inserts
+            .push(Insert::new("trim"));
         assert!(desk.studio.hosted_edit(&altered).is_none());
     }
     if count > 1 {
