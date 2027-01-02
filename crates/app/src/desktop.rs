@@ -1320,6 +1320,7 @@ impl Studio {
                 self.surround.forget();
                 self.riding.forget();
                 self.arm.reset();
+                self.tape.guitar_next = false;
                 self.tape.ready = false;
                 self.rack.clear();
                 self.sends.clear();
