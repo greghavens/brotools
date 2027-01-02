@@ -788,16 +788,19 @@ impl crate::Track {
     /// the boundary. Existing chains such as Down Mixer then EQ still run
     /// on every pair, including during bypass.
     pub(super) fn wide_slots(&self, rate: u32) -> &[Insert] {
+        self.checked_wide_slots(rate).unwrap_or(&self.inserts)
+    }
+    fn checked_wide_slots(&self, rate: u32) -> std::result::Result<&[Insert], &Insert> {
         let all = &self.inserts[..];
         if let Some(prefix) = self.routing.frozen_wide {
-            return &all[..prefix.min(all.len())];
+            return Ok(&all[..prefix.min(all.len())]);
         }
         if (self.routing.wide.is_none() && self.routing.led_by.is_none())
             || !self.routing.auxiliary
             || self.routing.master.is_some()
             || !RATES.contains(&rate)
         {
-            return all;
+            return Ok(all);
         }
         let Some(fold) = all.windows(2).position(|pair| {
             let mix = &pair[0];
@@ -807,7 +810,7 @@ impl crate::Track {
                 && mix.hardware.is_none()
                 && pair[1].spec().is_some_and(|s| !s.plays_wide())
         }) else {
-            return all;
+            return Ok(all);
         };
         let (wide, stereo) = all.split_at(fold + 1);
         let effect = |insert: &Insert| {
@@ -822,11 +825,16 @@ impl crate::Track {
                         && insert.latency(s, rate) == 0
                 })
         };
-        if stereo.iter().all(effect) { wide } else { all }
+        if let Some(bad) = stereo.iter().find(|slot| !effect(slot)) {
+            return Err(bad);
+        }
+        Ok(wide)
     }
 }
 /// Whether every insert supports the speaker pairs of a surround bus.
-pub(super) fn check_wide(inserts: &[Insert], bus: &str) -> Result<()> {
+pub(super) fn check_wide(track: &crate::Track, rate: u32) -> Result<()> {
+    let bus = &track.name;
+    let inserts=track.checked_wide_slots(rate).map_err(|bad|format!("{} cannot follow the stereo transition on {bus}. Use a built-in audio effect with zero latency and no external key, or route to a separate stereo aux.",bad.title()))?;
     let ours = |i: &Insert| i.foreign.is_none() && i.hardware.is_none();
     let fits = |i: &&Insert| ours(i) && i.spec().is_none_or(|s| s.plays_wide());
     let Some(insert) = inserts.iter().find(|i| !fits(i)) else {
