@@ -819,18 +819,28 @@ impl crate::Player {
             && node.exit.is_none()
             && node.saturation.is_none()
     }
-    /// On the control thread, select one unchanged read-mode Trim on a
-    /// longest path. A downstream delay could already contain audio
-    /// processed before the replacement inherits the original read tick.
+    /// Select a read-mode Trim on the longest path for transfer at entry.
     pub fn plan_trim_handoff(
         &mut self,
         old: &Arc<plugins::Live>,
         track: usize,
         slot: usize,
     ) -> bool {
-        let Some(graph) = self.graph.as_mut() else {
+        self.plan_padded_trim_handoff(old, track, slot, self.latency())
+    }
+    /// On the control thread, select one unchanged read-mode Trim. Both
+    /// racks must read the same timeline before any final master pad.
+    /// Callers must transfer the tick before this pad begins filling.
+    pub fn plan_padded_trim_handoff(
+        &mut self,
+        old: &Arc<plugins::Live>,
+        track: usize,
+        slot: usize,
+        delay: usize,
+    ) -> bool {
+        if !self.aligned_scalar_path(track, delay) {
             return false;
-        };
+        }
         let Some(live) = self
             .controls
             .get(track)
@@ -839,15 +849,10 @@ impl crate::Player {
         else {
             return false;
         };
-        if self.repeat.is_some()
-            || graph.latency == 0
-            || graph.waits.get(track) != Some(&0)
-            || graph.offsets.get(track) != Some(&0)
-            || graph.late.get(track) != Some(&graph.latency)
-            || graph.nodes[track].saturation.is_some()
-            || graph.nodes[track].master.is_none()
-            || !live.same_trim_automation(old, slot, graph.latency)
-        {
+        let Some(graph) = self.graph.as_mut() else {
+            return false;
+        };
+        if !live.same_trim_automation(old, slot, delay) {
             return false;
         }
         graph.trim_handoff = Some((old.clone(), [track, slot]));
