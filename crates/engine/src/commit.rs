@@ -83,29 +83,33 @@ impl Track {
             })
     }
 
-    /// A split can isolate a static send. Its separate master output
-    /// stays live on the source and is diverted away during each print.
+    /// Static Trim belongs to its individual input before the sum. A
+    /// send's separate master feed stays live and is diverted during print.
     fn simple_split_feed(&self, bus: &Track) -> bool {
-        match self.routing.sends.as_slice() {
-            [] => true,
+        if self.routing.sends.is_empty() && self.inserts.is_empty() {
+            return true;
+        }
+        let path = match self.routing.sends.as_slice() {
+            [] => self.routing.output.as_ref() == Some(&bus.name),
             [send] => {
                 self.routing.output.is_none()
-                    && bus.routing.output.is_none()
                     && send.bus == bus.name
                     && !send.rides()
                     && send.surround.is_none()
                     && send.still.is_none()
                     && send.suspended.is_empty()
-                    && self.routing.pair.is_none()
-                    && self.take.is_none()
-                    && self.props.groups.is_empty()
-                    && self.props.within.is_none()
-                    && self.props.elastic.is_none()
-                    && self.input.is_none()
-                    && !self.props.input_only.0
             }
             _ => false,
-        }
+        };
+        path && bus.routing.output.is_none()
+            && self.only_static_trim()
+            && self.routing.pair.is_none()
+            && self.take.is_none()
+            && self.props.groups.is_empty()
+            && self.props.within.is_none()
+            && self.props.elastic.is_none()
+            && self.input.is_none()
+            && !self.props.input_only.0
     }
     /// A strip of its own that keeps what the render left out.
     fn committed(&self, name: String, options: &Commit, inserts: usize, clips: Vec<Clip>) -> Self {
@@ -233,7 +237,7 @@ impl Session {
             let delay = t.props.delay;
             if t.routing.auxiliary
                 || t.frozen.is_some()
-                || !t.inserts.is_empty()
+                || !job.split && !t.inserts.is_empty()
                 || t.routing
                     .sends
                     .iter()
