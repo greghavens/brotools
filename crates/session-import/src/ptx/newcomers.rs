@@ -687,8 +687,11 @@ pub(super) fn verify_mono(seed_file: &str, out: &Rewritten, opened: &Session) ->
     if !expected.eq(opened.tracks.iter().map(|t| &t.name)) {
         return Err(fail.into());
     }
-    let mut labels = BTreeSet::new();
-    if opened.tracks.iter().all(|t| labels.insert(&t.name)) {
+    let mut labels = BTreeMap::new();
+    for track in &opened.tracks {
+        *labels.entry(&track.name).or_insert(0usize) += 1;
+    }
+    if labels.len() == opened.tracks.len() {
         return Ok(());
     }
     let doc = Document::decode(&out.bytes)?;
@@ -716,16 +719,7 @@ pub(super) fn verify_mono(seed_file: &str, out: &Rewritten, opened: &Session) ->
         let channels = &doc.tracks[at].channels;
         let expected = match channels.len() {
             1 if strip.mono => origin(Origin::Audio, first),
-            2 if !strip.mono
-                && opened
-                    .tracks
-                    .iter()
-                    .filter(|t| t.name == track.name)
-                    .count()
-                    == 1 =>
-            {
-                origin(Origin::Strip, at)
-            }
+            2 if !strip.mono && labels[&track.name] == 1 => origin(Origin::Strip, at),
             _ => return Err(fail.into()),
         };
         if row != at
