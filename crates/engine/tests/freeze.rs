@@ -2123,6 +2123,122 @@ fn committed_bus_keeps_the_common_delay_of_later_clips() -> Result<()> {
 }
 
 #[test]
+fn split_commit_keeps_mixed_input_delays_across_loop_turns() -> Result<()> {
+    for (a, other, bus, source) in [
+        (100, 0, 0, CommitSource::Inactive),
+        (-100, 0, 0, CommitSource::Mute),
+        (100, -50, 0, CommitSource::Inactive),
+        (100, 30, 500, CommitSource::HideInactive),
+    ] {
+        let mut b = Bench::new(48_000, &[("A", 1), ("B", 2), ("C", 1)])?;
+        for (t, start) in b.doc.tracks.iter_mut().zip([4000, 5000, 6000]) {
+            t.clips[0].start = start;
+            t.routing.output = Some("Bus".into());
+            t.gain = 0.75;
+        }
+        b.doc.tracks.push(Track::auxiliary("Bus".into()));
+        for (i, offset) in [a, other, a, bus].into_iter().enumerate() {
+            b.doc.set_delay(
+                i,
+                DelayProps {
+                    offset,
+                    ..Default::default()
+                },
+            )?;
+        }
+        let live = heard_in_loop(&b)?;
+        let whole = b.play(1.2)?;
+        let options = Commit {
+            source,
+            ..plain([3])
+        };
+        assert_eq!(b.doc.split_commit_count(&options), Some(2));
+        let made = b.doc.commit_split_offsets(
+            &b.project,
+            &mut b.pool,
+            &options,
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        assert_eq!(made.tracks.len(), 2);
+        let offsets: BTreeSet<_> = made
+            .tracks
+            .iter()
+            .map(|&i| b.doc.tracks[i].props.delay.offset)
+            .collect();
+        assert_eq!(offsets, BTreeSet::from([a + bus, other + bus]));
+        b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
+        alike(&whole, &b.play(1.2)?);
+        alike(&live, &heard_in_loop(&b)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn split_commit_refuses_processing_and_partial_selections_before_render() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    for t in &mut b.doc.tracks {
+        t.routing.output = Some("Bus".into());
+    }
+    b.doc.tracks.push(Track::auxiliary("Bus".into()));
+    let options = plain([2]);
+    assert_eq!(b.doc.split_commit_count(&options), None);
+    b.doc.set_delay(
+        0,
+        DelayProps {
+            offset: 100,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(b.doc.split_commit_count(&options), Some(2));
+    assert_eq!(
+        b.doc.split_commit_count(&Commit {
+            range: Some(10..100),
+            ..options.clone()
+        }),
+        None
+    );
+    b.doc.tracks[0].gain_points = line(&[(0, 0.3), (46_000, 1.)]);
+    assert_eq!(b.doc.split_commit_count(&options), None);
+    b.doc.tracks[0].gain_points = Default::default();
+    let files = b.dir.path().read_dir()?.count();
+    let before = b.doc.clone();
+    let delete = Commit {
+        source: CommitSource::Delete,
+        ..options.clone()
+    };
+    let error = b
+        .doc
+        .commit_split_offsets(
+            &b.project,
+            &mut b.pool,
+            &delete,
+            &Reserved::default(),
+            &Watch::default(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("still uses Bus"));
+    assert_eq!(b.doc, before);
+    assert_eq!(b.dir.path().read_dir()?.count(), files);
+    b.doc.tracks[2].inserts.push(Insert::new("limiter"));
+    let prior = b.doc.clone();
+    assert!(
+        b.doc
+            .commit_split_offsets(
+                &b.project,
+                &mut b.pool,
+                &options,
+                &Reserved::default(),
+                &Watch::default()
+            )
+            .is_err()
+    );
+    assert_eq!(b.doc, prior);
+    assert_eq!(b.dir.path().read_dir()?.count(), files);
+    Ok(())
+}
+
+#[test]
 fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
     for (source, bus_offset, noise) in [
         (-100, 100, false),
