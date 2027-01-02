@@ -329,7 +329,7 @@ fn a_save_goes_on_without_one_that_is_off() -> Result<()> {
     desk.look();
     let mut append = desk.studio.doc.clone().unwrap();
     append.tracks[0].inserts.push(Insert::new("trim"));
-    assert!(desk.studio.hosted_append(&append).is_none());
+    assert!(desk.studio.hosted_edit(&append).is_none());
     assert!(
         desk.studio
             .hosts
@@ -1026,20 +1026,67 @@ fn new_effects_join_running_playback() -> Result<()> {
 }
 #[test]
 fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Result<()> {
-    verify_hosted_append(&[1], 0)
+    verify_hosted_edits(&[1], 0, false)
 }
 #[test]
 fn appending_trim_to_several_running_hosts_keeps_the_exact_stereo_timeline() -> Result<()> {
-    verify_hosted_append(&[2], 0)?;
-    verify_hosted_append(&[3], 0)
+    verify_hosted_edits(&[2], 0, false)?;
+    verify_hosted_edits(&[3], 0, false)
 }
 #[test]
 fn appending_trim_to_parallel_hosted_chains_keeps_both_timelines() -> Result<()> {
-    verify_hosted_append(&[1, 2], 0)?;
-    verify_hosted_append(&[1, 2], 1)?;
-    verify_hosted_append(&[1, 1], 1)
+    verify_hosted_edits(&[1, 2], 0, false)?;
+    verify_hosted_edits(&[1, 2], 1, false)?;
+    verify_hosted_edits(&[1, 1], 1, false)
 }
-fn verify_hosted_append(counts: &[usize], target: usize) -> Result<()> {
+#[test]
+fn final_native_effect_can_be_replaced_and_removed_with_hosted_chains_running() -> Result<()> {
+    verify_hosted_edits(&[1], 0, true)?;
+    verify_hosted_edits(&[1, 2], 0, true)?;
+    verify_hosted_edits(&[1, 2], 1, true)
+}
+fn verify_suffix_refusals(studio: &mut Studio, target: usize, count: usize) {
+    let current = studio.doc.as_ref().unwrap().clone();
+    let mut remove = current.clone();
+    remove.tracks[target].inserts.pop();
+    assert!(studio.hosted_edit(&remove).is_some());
+    let mut replacement = current.clone();
+    replacement.tracks[target].inserts[count] = Insert::new("limiter");
+    assert!(studio.hosted_edit(&replacement).is_none());
+    let mut doubled = current.clone();
+    doubled.tracks[target].inserts.push(Insert::new("trim"));
+    assert!(studio.hosted_edit(&doubled).is_none());
+    let mut reordered = current.clone();
+    reordered.tracks[target].inserts.swap(count, 0);
+    assert!(studio.hosted_edit(&reordered).is_none());
+    // Reject unsafe outgoing effects, even on a shorter path
+    // where their latency could leave the graph delay unchanged.
+    for fault in [
+        "delay",
+        "bypass",
+        "key",
+        "hardware",
+        "automation",
+        "saved state",
+    ] {
+        let mut altered = current.clone();
+        let effect = &mut altered.tracks[target].inserts[count];
+        match fault {
+            "delay" => *effect = Insert::new("limiter"),
+            "bypass" => effect.bypass = true,
+            "key" => effect.key = Some("Input".into()),
+            "hardware" => effect.hardware = Some("Loop".into()),
+            "automation" => {
+                effect.moves.insert("gain".into(), Default::default());
+            }
+            _ => effect.original_state = Some("ff".into()),
+        }
+        let original = studio.doc.replace(altered);
+        assert!(studio.hosted_edit(&remove).is_none(), "{fault}");
+        studio.doc = original;
+    }
+}
+fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool) -> Result<()> {
     const SHIFT: usize = 317;
     let count = counts[target];
     use crate::desktop::plugins::Change;
@@ -1096,128 +1143,141 @@ fn verify_hosted_append(counts: &[usize], target: usize) -> Result<()> {
     let mut append = desk.studio.doc.clone().unwrap();
     append.tracks[target].inserts.push(Insert::new("trim"));
     plugs.still(true);
-    assert!(desk.studio.hosted_append(&append).is_none());
+    assert!(desk.studio.hosted_edit(&append).is_none());
     plugs.still(false);
-    assert!(desk.studio.hosted_append(&append).is_some());
+    assert!(desk.studio.hosted_edit(&append).is_some());
     let mut delayed = append.clone();
     delayed.tracks[target].inserts[count] = Insert::new("limiter");
-    assert!(desk.studio.hosted_append(&delayed).is_none());
+    assert!(desk.studio.hosted_edit(&delayed).is_none());
     if counts.len() == 2 {
         let other = 1 - target;
         let mut altered = append.clone();
         altered.tracks[other].inserts[0].bypass = true;
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
         altered.tracks[other].inserts.push(Insert::new("trim"));
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
         altered.tracks[other].routing.output = Some("Bus".into());
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
         altered.tracks[other].props.delay.offset = 1;
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
         altered.tracks[other].props.input_only.0 = true;
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
         altered.compensate(false);
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
         altered.tracks[2].inserts.push(Insert::new("trim"));
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
     }
     if count > 1 {
         let mut altered = append.clone();
         altered.tracks[target].inserts.swap(0, count - 1);
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
         altered.tracks[target].inserts[count - 1] = altered.tracks[target].inserts[0].clone();
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
         altered.tracks[target].inserts[count - 1].bypass = true;
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
         let mut altered = append.clone();
         altered.tracks[target].inserts[count - 1]
             .foreign
             .as_mut()
             .unwrap()
             .state = level(0.125);
-        assert!(desk.studio.hosted_append(&altered).is_none());
+        assert!(desk.studio.hosted_edit(&altered).is_none());
     }
     append.tracks[target].inserts[count] = Insert::new("drums");
-    assert!(desk.studio.hosted_append(&append).is_none());
-    let old = desk.studio.playback.as_ref().unwrap().ctrl.clone();
-    let first = hosts
-        .iter()
-        .map(|h| h.statuses()[0].clone())
-        .collect::<Vec<_>>();
-    let gain = 0.5f32.powi(counts[0] as i32);
-    let second_gain = counts.get(1).map_or(0., |n| 0.5 * 0.5f32.powi(*n as i32));
-    let delay =
-        *counts.iter().max().unwrap() * brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
-    let start = old.reached() as usize - delay;
-    assert!(desk.studio.change_chain(target, Change::Add("trim"))?);
-    let new = desk.studio.playback.as_ref().unwrap().ctrl.clone();
-    assert!(!Arc::ptr_eq(&new, &old));
-    let mut successors = Vec::new();
-    for (host, old) in hosts.iter().zip(&first) {
-        let clients = host.statuses();
-        assert_eq!(clients.len(), 2);
-        assert!(Arc::ptr_eq(old, &clients[0]) && !Arc::ptr_eq(old, &clients[1]));
-        assert!(clients[0].is_processing());
-        assert!(!clients[1].is_processing());
-        successors.push(clients[1].clone());
+    assert!(desk.studio.hosted_edit(&append).is_none());
+    let mut edits = vec![("append", Change::Add("trim"))];
+    if replace_and_remove {
+        edits.push(("replace", Change::Replace(count, "eq7")));
+        edits.push(("remove", Change::Remove(count)));
     }
-    let mut heard = 0;
-    let mut joined = 0;
-    let mut warmed = 0;
-    while joined < 8 {
-        assert!(heard < 4 * RATE as usize, "replacement never started");
-        let out = desk.rig.turn(
-            |out, time, now| {
-                desk.ends
-                    .borrow_mut()
-                    .0
-                    .as_mut()
-                    .unwrap()
-                    .render(out, time, now)
-            },
-            |_, _, _| {},
-        );
-        for frame in out.as_chunks::<4>().0 {
-            let expected = desk.music[(start + heard) % desk.music.len()];
-            let second = desk.music[(start + heard - SHIFT) % desk.music.len()];
-            let reference = [0, 1].map(|i| expected[i] * gain + second[i] * second_gain);
-            assert!(
-                (frame[0] - reference[0]).abs() < 1e-6 && (frame[1] - reference[1]).abs() < 1e-6,
-                "{counts:?}, append to {target}, callback frame {heard} at {start}: {:?} expected {reference:?}",
-                &frame[..2]
+    for (name, change) in edits {
+        if !matches!(change, Change::Add(_)) {
+            verify_suffix_refusals(&mut desk.studio, target, count);
+        }
+        let old = desk.studio.playback.as_ref().unwrap().ctrl.clone();
+        let first = hosts
+            .iter()
+            .map(|h| h.statuses()[0].clone())
+            .collect::<Vec<_>>();
+        let gain = 0.5f32.powi(counts[0] as i32);
+        let second_gain = counts.get(1).map_or(0., |n| 0.5 * 0.5f32.powi(*n as i32));
+        let delay =
+            *counts.iter().max().unwrap() * brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
+        let start = old.reached() as usize - delay;
+        assert!(desk.studio.change_chain(target, change)?);
+        let new = desk.studio.playback.as_ref().unwrap().ctrl.clone();
+        assert!(!Arc::ptr_eq(&new, &old));
+        let mut successors = Vec::new();
+        for (host, old) in hosts.iter().zip(&first) {
+            let clients = host.statuses();
+            assert_eq!(clients.len(), 2);
+            assert!(Arc::ptr_eq(old, &clients[0]) && !Arc::ptr_eq(old, &clients[1]));
+            assert!(clients[0].is_processing());
+            assert!(!clients[1].is_processing());
+            successors.push(clients[1].clone());
+        }
+        let mut heard = 0;
+        let mut joined = 0;
+        let mut warmed = 0;
+        while joined < 8 {
+            assert!(heard < 4 * RATE as usize, "replacement never started");
+            let out = desk.rig.turn(
+                |out, time, now| {
+                    desk.ends
+                        .borrow_mut()
+                        .0
+                        .as_mut()
+                        .unwrap()
+                        .render(out, time, now)
+                },
+                |_, _, _| {},
             );
-            heard += 1;
+            for frame in out.as_chunks::<4>().0 {
+                let expected = desk.music[(start + heard) % desk.music.len()];
+                let second = desk.music[(start + heard - SHIFT) % desk.music.len()];
+                let reference = [0, 1].map(|i| expected[i] * gain + second[i] * second_gain);
+                assert!(
+                    (frame[0] - reference[0]).abs() < 1e-6
+                        && (frame[1] - reference[1]).abs() < 1e-6,
+                    "{counts:?}, {name} on {target}, callback frame {heard} at {start}: {:?} expected {reference:?}",
+                    &frame[..2]
+                );
+                heard += 1;
+            }
+            let all_processing = successors.iter().all(|client| client.is_processing());
+            if new.begun.load(Acquire) {
+                assert!(all_processing);
+                assert_eq!(warmed, delay);
+                joined += 1;
+            } else if all_processing {
+                // Each test helper adds 1,536 frames, exactly six simulated
+                // device blocks. The old mix still plays throughout.
+                assert!(first.iter().all(|client| client.is_processing()));
+                warmed += out.len() / 4;
+            }
+            desk.poll();
+            desk.look();
+            thread::sleep(Duration::from_millis(6));
         }
-        let all_processing = successors.iter().all(|client| client.is_processing());
-        if new.begun.load(Acquire) {
-            assert!(all_processing);
-            assert_eq!(warmed, delay);
-            joined += 1;
-        } else if all_processing {
-            // Each test helper adds 1,536 frames, exactly six simulated
-            // device blocks. The old mix still plays throughout.
-            assert!(first.iter().all(|client| client.is_processing()));
-            warmed += out.len() / 4;
+        assert_eq!(new.reached() as usize, start + heard + delay);
+        eprintln!(
+            "Verified {heard} stereo frames, {warmed} primed for {counts:?}, {name} on {target}"
+        );
+        // The UI usually sweeps the finished renderer from poll_ears.
+        desk.studio.open_out(RATE)?.sweep();
+        for (host, active) in hosts.iter().zip(&successors) {
+            assert_eq!(host.statuses().len(), 1);
+            assert!(Arc::ptr_eq(&host.statuses()[0], active));
+            assert_eq!(active.missed(), 0);
         }
-        desk.poll();
-        desk.look();
-        thread::sleep(Duration::from_millis(6));
-    }
-    assert_eq!(new.reached() as usize, start + heard + delay);
-    eprintln!("Verified {heard} stereo frames, {warmed} primed for {counts:?}, append to {target}");
-    // The UI usually sweeps the finished renderer from poll_ears.
-    desk.studio.open_out(RATE)?.sweep();
-    for (host, active) in hosts.iter().zip(&successors) {
-        assert_eq!(host.statuses().len(), 1);
-        assert!(Arc::ptr_eq(&host.statuses()[0], active));
-        assert_eq!(active.missed(), 0);
     }
     Ok(())
 }
@@ -1235,7 +1295,7 @@ fn shared_hosts_keep_their_instances_and_transport_through_edits() -> Result<()>
     });
     let mut append = desk.studio.doc.clone().unwrap();
     append.tracks[0].inserts.push(Insert::new("trim"));
-    assert!(desk.studio.hosted_append(&append).is_none());
+    assert!(desk.studio.hosted_edit(&append).is_none());
     for edit in [
         Change::Add("trim"),
         Change::Swap(0, 1),
