@@ -425,6 +425,18 @@ fn follow_rendered_warp() -> Result<()> {
         &Default::default(),
     )?;
     let original = doc.tracks[2].clips[0].clone();
+    doc.new_playlists(&[2].into(), None, true)?;
+    let alternate = doc
+        .playlists(2)
+        .into_iter()
+        .find(|l| l.lane != 2)
+        .unwrap()
+        .lane;
+    let mut listed = original.clone();
+    listed.props.name = Some("Printed trim".into());
+    listed.offset += 128;
+    listed.frames -= 128;
+    doc.loose = vec![listed.clone()];
     let mut locked = original.clone();
     locked.start += locked.frames;
     locked.props.lock.edit = true;
@@ -453,6 +465,16 @@ fn follow_rendered_warp() -> Result<()> {
     assert_eq!(map.marks, original.props.warp.as_ref().unwrap().marks);
     assert_eq!((map.cents, map.formants), (200, Some(0)));
     assert_eq!(desk.clips(2)[1], locked);
+    assert!(now.is_aside(alternate));
+    assert_eq!(desk.clips(alternate)[0].media, updated.media);
+    assert_eq!(desk.clips(alternate)[0].props.warp, updated.props.warp);
+    assert_eq!(now.loose[0].media, updated.media);
+    assert_eq!(now.loose[0].sha256, updated.sha256);
+    assert_eq!(now.loose[0].props.name, listed.props.name);
+    assert_eq!(
+        (now.loose[0].offset, now.loose[0].frames),
+        (listed.offset, listed.frames)
+    );
     let mut expected = now.clone();
     let mut source = fresh.clone();
     source.start = mono.start;
