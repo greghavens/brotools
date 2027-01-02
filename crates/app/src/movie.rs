@@ -386,7 +386,7 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
             }
             // Pictures that are packed one by another come later than they lie there.
             let composition = find(stbl, b"ctts", room)?;
-            let first = match composition {
+            let mut first = match composition {
                 // The newer kind can also say that one comes sooner.
                 Some(all) if big(all, 4)? > 0 && all[0] == 1 => {
                     f64::from(big(all, 12)? as i32) / f64::from(clock)
@@ -413,47 +413,17 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
                         boundaries.push(ticks);
                     }
                 }
-                // Repeated composition runs can describe the same offset. Honor
-                // all of them, and reject only a non-monotonic presentation order.
                 if let Some(all) = composition
                     && big(all, 4)? > 0
                 {
-                    if all[0] > 1 {
-                        return Err(EDITS.into());
-                    }
-                    let signed = |value: u32| {
-                        if all[0] == 1 {
-                            i64::from(value as i32)
-                        } else {
-                            i64::from(value)
-                        }
-                    };
-                    let origin = signed(big(all, 12)?);
-                    let mut at = 0usize;
-                    let mut delta = 0;
-                    for row in table(all, 4, 8, room)? {
-                        let n = big(row, 0)? as usize;
-                        if n == 0 || n > parts.len() - at {
-                            return Err(EDITS.into());
-                        }
-                        delta = signed(big(row, 4)?) - origin;
-                        for tick in &mut boundaries[at..at + n] {
-                            *tick = tick.checked_add_signed(delta).ok_or(EDITS)?;
-                        }
-                        at += n;
-                    }
-                    if at != parts.len() {
-                        return Err(EDITS.into());
-                    }
-                    boundaries[at] = boundaries[at].checked_add_signed(delta).ok_or(EDITS)?;
-                    if boundaries.windows(2).any(|p| p[0] >= p[1]) {
-                        return Err(
-                            "uneven frames with reordered pictures require an optimized movie"
-                                .into(),
-                        );
-                    }
+                    first =
+                        present(all, &mut parts, &mut boundaries, room)? as f64 / f64::from(clock);
                 }
-                let tick = (skip / speed * f64::from(clock)).round();
+                let tick = if lies == Lies::default() {
+                    0.
+                } else {
+                    ((lies.skip - first) * f64::from(clock)).round()
+                };
                 if tick < 0. {
                     return Err(EDITS.into());
                 }
@@ -465,6 +435,15 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
                         let end = from.saturating_add((length * f64::from(clock)).round() as u64);
                         // The duration in the edit list has the coarser movie timescale.
                         let tolerance = u64::from(clock).div_ceil(u64::from(whole.max(1)));
+                        // A final B-frame may decode with a longer duration than
+                        // the presentation interval left by the movie edit list.
+                        let last = parts.len();
+                        if last > 0
+                            && end > boundaries[last - 1]
+                            && end.saturating_add(tolerance) < boundaries[last]
+                        {
+                            boundaries[last] = end;
+                        }
                         let i = boundaries.partition_point(|&t| t < end);
                         [i.saturating_sub(1), i]
                             .into_iter()
@@ -598,6 +577,50 @@ fn lies(own: &[u8], whole: u32, clock: u32, room: &Room) -> Result<Lies> {
         false => Err(EDITS.into()),
     }
 }
+/// Composition times are relative to decoding times. Sort the samples and
+/// their offsets together, retaining the final displayed sample's own duration.
+/// External decoders already emit presentation order. Native decoders need
+/// this same permutation of file locations for each random-access request.
+fn present(all: &[u8], parts: &mut [Part], bounds: &mut [u64], room: &Room) -> Result<i64> {
+    if all[0] > 1 {
+        return Err(EDITS.into());
+    }
+    room.spend(parts.len() as u64 * 32)?;
+    let mut pictures = Vec::with_capacity(parts.len());
+    for row in table(all, 4, 8, room)? {
+        let n = big(row, 0)? as usize;
+        let at = pictures.len();
+        if n == 0 || n > parts.len() - at {
+            return Err(EDITS.into());
+        }
+        let offset = big(row, 4)?;
+        let offset = if all[0] == 1 {
+            i64::from(offset as i32)
+        } else {
+            i64::from(offset)
+        };
+        for i in at..at + n {
+            let presentation = i64::try_from(bounds[i])?.checked_add(offset).ok_or(EDITS)?;
+            pictures.push((presentation, parts[i], bounds[i + 1] - bounds[i]));
+        }
+    }
+    if pictures.len() != parts.len() {
+        return Err(EDITS.into());
+    }
+    pictures.sort_unstable_by_key(|p| p.0);
+    let first = pictures.first().ok_or(EDITS)?.0;
+    let duration = pictures.last().ok_or(EDITS)?.2;
+    for (i, (time, part, _)) in pictures.into_iter().enumerate() {
+        bounds[i] = time.abs_diff(first);
+        if i > 0 && bounds[i] == bounds[i - 1] {
+            return Err("two pictures have the same presentation time".into());
+        }
+        parts[i] = part;
+    }
+    bounds[parts.len()] = bounds[parts.len() - 1].checked_add(duration).ok_or(EDITS)?;
+    Ok(first)
+}
+
 /// Nominal frame rate for display. Variable-rate timelines use the exact boundaries.
 fn nominal(times: &[(u64, u32)], clock: u32) -> Result<Pace> {
     let most = times
