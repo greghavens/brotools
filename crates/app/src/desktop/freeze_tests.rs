@@ -159,6 +159,42 @@ fn commit_makes_new_tracks_from_the_dialog() -> Result<()> {
     Ok(())
 }
 #[test]
+fn split_commit_is_an_explicit_single_undo() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        for track in &mut d.tracks {
+            track.routing.output = Some("Bus".into());
+        }
+        d.tracks
+            .push(brotools_engine::Track::auxiliary("Bus".into()));
+        d.set_delay(
+            0,
+            brotools_engine::DelayProps {
+                offset: 100,
+                ..Default::default()
+            },
+        )?;
+        Ok(set([2]))
+    })?;
+    w.studio.choose(set([2]));
+    let before = doc(&w).clone();
+    w.frame(key(COMMIT.1, COMMIT.0));
+    assert_eq!(w.studio.freezer.split_count, Some(2));
+    assert!(!w.studio.freezer.split);
+    w.studio.freezer.split = true;
+    w.frame(key(Button::Escape, Modifiers::NONE));
+    w.frame(key(COMMIT.1, COMMIT.0));
+    assert!(!w.studio.freezer.split);
+    w.studio.freezer.split = true;
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    assert_eq!(wait(&mut w), "Committed");
+    assert_eq!(w.studio.chosen(), set([3, 4]));
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+
+#[test]
 fn bounce_writes_files_and_changes_nothing() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.choose(set([0, 1]));

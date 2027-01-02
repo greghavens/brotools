@@ -86,6 +86,7 @@ impl std::fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 /// One track to render.
+#[derive(Clone)]
 pub(super) struct Job {
     pub track: usize,
     /// How many inserts, from the top, to go through.
@@ -111,6 +112,8 @@ pub(super) struct Job {
     pub exact: bool,
     /// A shared input offset reapplied by the committed track.
     pub input_offset: i64,
+    /// Print only direct inputs with this offset, including zero.
+    pub split: bool,
 }
 impl Job {
     pub fn new(track: usize, inserts: usize) -> Self {
@@ -129,6 +132,7 @@ impl Job {
             detect: false,
             exact: true,
             input_offset: 0,
+            split: false,
         }
     }
 }
@@ -443,7 +447,12 @@ impl Session {
         let mut doc = doc.played()?.into_owned();
         doc.minimum_frames = Some(end);
         doc.locations.clear();
-        let needed = doc.feeding(job, true);
+        let mut needed = doc.feeding(job, true);
+        if job.split {
+            needed.retain(|&i| {
+                i == job.track || doc.tracks[i].props.delay.offset == job.input_offset
+            });
+        }
         let taken = |name: &str| doc.tracks.iter().any(|t| t.name == name);
         let mut names = (0..).map(|n| format!("elsewhere {n}"));
         let nowhere = names.find(|n| !taken(n)).ok_or("no name left")?;
@@ -472,7 +481,7 @@ impl Session {
                 }
                 continue;
             }
-            if needed.contains(&i) && job.input_offset != 0 {
+            if job.split || needed.contains(&i) && job.input_offset != 0 {
                 t.props.delay.offset = 0;
             }
             if !needed.contains(&i) {
