@@ -423,6 +423,49 @@ fn print_samples(
     Ok(start..end)
 }
 
+// A cut in a print can make several references to one physical file.
+// Only accept one uninterrupted run in both timeline and file order.
+// Other references, including undo history, are checked before installation.
+fn print_run(clips: &[brotools_engine::Clip], range: &std::ops::Range<u64>) -> Option<Vec<usize>> {
+    if range.is_empty() {
+        return None;
+    }
+    let mut hits = clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.start < range.end && range.start < c.start.saturating_add(c.frames))
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    hits.sort_by_key(|&i| clips[i].start);
+    let first = &clips[*hits.first()?];
+    if first.start > range.start {
+        return None;
+    }
+    let mut at = first.start;
+    let mut offset = first.offset;
+    for &i in &hits {
+        let c = &clips[i];
+        if c.start != at
+            || c.offset != offset
+            || c.frames == 0
+            || c.media != first.media
+            || c.sha256 != first.sha256
+            || c.right.is_some()
+            || !c.props.groups.is_empty()
+            || c.props.warp.is_some()
+            || c.props.notes.is_some()
+            || c.props.channel.is_some()
+            || (hits.len() > 1
+                && (c.muted || c.props.lock.edit || c.props.lock.time || c.fades.is_some()))
+        {
+            return None;
+        }
+        at = at.checked_add(c.frames)?;
+        offset = offset.checked_add(c.frames)?;
+    }
+    (at >= range.end).then_some(hits)
+}
+
 /// Where this clip is among the clips after a render: itself, or else the print
 /// that has taken its place. Of clips that are all alike one is gone then.
 fn successor(
@@ -815,7 +858,7 @@ impl Studio {
         );
         let owner = own.id;
         let playlist = if !preview && own.overwrite {
-            let no = "Overwrite needs a range inside one clip, clip by clip, with Use in Playlist";
+            let no = "Overwrite needs one continuous print, clip by clip, with Use in Playlist";
             let &t = target.tracks.first().ok_or(no)?;
             if target.tracks.len() != 1 || !own.has_whole() || !own.playlist {
                 return Err(no.into());
@@ -823,23 +866,7 @@ impl Studio {
             let c = if let Some(index) = target.clip {
                 index
             } else {
-                let mut hits = doc.tracks[t].clips.iter().enumerate().filter(|(_, clip)| {
-                    clip.start < target.range.end
-                        && target.range.start < clip.start.saturating_add(clip.frames)
-                });
-                let (index, clip) = hits.next().ok_or(no)?;
-                if hits.next().is_some()
-                    || target.range.start < clip.start
-                    || target.range.end > clip.start.checked_add(clip.frames).ok_or(no)?
-                    || target.range.is_empty()
-                    || !clip.props.groups.is_empty()
-                    || clip.props.warp.is_some()
-                    || clip.props.notes.is_some()
-                    || clip.props.channel.is_some()
-                {
-                    return Err(no.into());
-                }
-                index
+                print_run(&doc.tracks[t].clips, &target.range).ok_or(no)?[0]
             };
             job.handles = Handles::Frames(0);
             Destination::Replace(t, c, target.range.start, target.range.end)
@@ -1161,9 +1188,15 @@ impl Studio {
     ) -> Result<()> {
         use brotools_engine::{open_audio, replace_wav};
         let no = "Select a range within the last unshared AudioSuite print in this session";
-        let [printed] = files else {
-            return Err(no.into());
+        let originals = &before.tracks[t].clips;
+        let run = if files.len() > 1 {
+            print_run(originals, &range).ok_or(no)?
+        } else {
+            vec![c]
         };
+        if run.len() != files.len() || run.first() != Some(&c) {
+            return Err(no.into());
+        }
         let old = &before.tracks[t].clips[c];
         let root = self
             .path
@@ -1184,27 +1217,32 @@ impl Studio {
                 .media(&before)
                 .filter(|(p, _)| root.join(p).canonicalize().is_ok_and(|p| p == source))
                 .count()
-                != 1
+                != run.len()
         {
             return Err(no.into());
         }
         let mut next = before.clone();
         let clips = &mut next.tracks[t].clips;
         clips.clone_from(&done.tracks[t].clips);
-        let index = successor(old, &before.tracks[t].clips, clips, files).ok_or(no)?;
-        let new = &mut clips[index];
-        if root.join(&new.media) != *printed
-            || new.right.is_some()
-            || new.offset != 0
+        let mut pending = files
+            .iter()
+            .map(PathBuf::as_path)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut prints = Vec::new();
+        for (i, clip) in clips.iter().enumerate() {
+            if let Some(file) = pending.take(root.join(&clip.media).as_path()) {
+                prints.push((i, file));
+            }
+        }
+        if !pending.is_empty()
+            || prints.len() != run.len()
             || range.is_empty()
             || range.start < old.start
-            || range.end > old.start.checked_add(old.frames).ok_or(no)?
-            || new.start != range.start
-            || new.frames != range.end - range.start
         {
             return Err(no.into());
         }
-        let offset = old.offset.checked_add(new.start - old.start).ok_or(no)?;
+        let index = prints[0].0;
+        let offset = old.offset.checked_add(range.start - old.start).ok_or(no)?;
         let check = |path: &std::path::Path| -> Result<_> {
             let meta = path.symlink_metadata()?;
             if !meta.is_file()
@@ -1217,27 +1255,45 @@ impl Studio {
             Ok((reader.spec(), u64::from(reader.duration())))
         };
         let (spec, total) = check(&source)?;
-        if old
-            .offset
-            .checked_add(old.frames)
-            .is_none_or(|end| end > total)
-            || check(printed)? != (spec, new.frames)
-        {
-            return Err("Overwrite requires the same channel and sample format".into());
-        }
-        let print_hash = new.sha256.as_deref().ok_or(no)?.to_owned();
-        let patch = if total == new.frames {
-            None
-        } else {
-            let stride = u64::from(spec.channels) * u64::from(spec.bits_per_sample / 8);
-            let data = |file: &std::path::Path, frames| -> Result<_> {
-                let span = print_samples(std::fs::File::open(file)?, spec, frames)?;
-                Ok(span.start as u64..span.end as u64)
-            };
-            let at = data(&source, total)?.start + offset * stride;
-            new.offset = offset;
-            Some((at, data(printed, new.frames)?))
+        let stride = u64::from(spec.channels) * u64::from(spec.bits_per_sample / 8);
+        let data = |file: &std::path::Path, frames| -> Result<_> {
+            let span = print_samples(std::fs::File::open(file)?, spec, frames)?;
+            Ok(span.start as u64..span.end as u64)
         };
+        let mut parts = Vec::new();
+        let mut cursor = range.start;
+        for (&original, &(i, printed)) in run.iter().zip(&prints) {
+            let prior = &originals[original];
+            let new = &mut clips[i];
+            let end = range
+                .end
+                .min(prior.start.checked_add(prior.frames).ok_or(no)?);
+            if new.right.is_some()
+                || new.offset != 0
+                || new.start != cursor
+                || cursor < prior.start
+                || end <= cursor
+                || new.frames != end - cursor
+                || prior
+                    .offset
+                    .checked_add(prior.frames)
+                    .is_none_or(|n| n > total)
+            {
+                return Err(no.into());
+            }
+            if check(printed)? != (spec, new.frames) {
+                return Err("Overwrite requires the same channel and sample format".into());
+            }
+            let expected = done.tracks[t].clips[i].sha256.as_deref().ok_or(no)?;
+            parts.push((printed, expected, data(printed, new.frames)?));
+            new.offset = prior.offset.checked_add(cursor - prior.start).ok_or(no)?;
+            new.media.clone_from(&old.media);
+            cursor = end;
+        }
+        if cursor != range.end {
+            return Err(no.into());
+        }
+        let at = data(&source, total)?.start + offset * stride;
         let prompt = format!(
             "Replace {}? Other sessions using this file may need relinking. A WAV backup will be kept. Undo plays the backup and leaves the replacement on disk.",
             source.display()
@@ -1247,14 +1303,16 @@ impl Studio {
             return Ok(());
         }
         let saved = digest.clone();
-        let (backup, hash) = replace_wav(&source, &saved, printed, &print_hash, patch)?;
-        new.media.clone_from(&old.media);
-        // Only the original clip used this file. Refresh all pieces made
-        // by splitting that clip so the handles and both trims still load.
+        let (backup, hash) = brotools_engine::replace_wav_parts(&source, &saved, at, &parts)?;
+        // The count above excludes any other uses. Refresh the selected
+        // pieces and the trims left outside the selection together.
         for part in clips.iter_mut().filter(|part| part.media == old.media) {
             part.sha256 = Some(hash.clone());
         }
-        before.tracks[t].clips[c].media = backup.strip_prefix(&root).unwrap_or(&backup).to_owned();
+        let saved_media = backup.strip_prefix(&root).unwrap_or(&backup);
+        for i in run {
+            before.tracks[t].clips[i].media = saved_media.to_owned();
+        }
         let previous = self.doc.replace(before.clone());
         self.suites.last_print = None;
         let placed = (|| -> Result<()> {
