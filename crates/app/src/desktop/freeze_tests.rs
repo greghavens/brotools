@@ -215,6 +215,44 @@ fn bounce_writes_files_and_changes_nothing() -> Result<()> {
     Ok(())
 }
 #[test]
+fn track_bounce_prints_the_final_down_mixer_as_stereo() -> Result<()> {
+    use brotools_engine::{Layout, Surround, Track};
+    for layout in [Layout::Five, Layout::Seven] {
+        let mut w = Window::new()?;
+        w.studio.rework("", |doc, _, _| {
+            let mut bus = Track::auxiliary("Bed".into());
+            bus.routing.wide = Some(layout);
+            bus.inserts.push(Insert::new("fold"));
+            doc.tracks[0].routing.output = Some(bus.name.clone());
+            doc.tracks[0].props.surround = Some(Box::new(Surround {
+                at: layout.speakers().last().unwrap().position().unwrap(),
+                width: 0.,
+                ..Default::default()
+            }));
+            doc.tracks.push(bus);
+            Ok(set([2]))
+        })?;
+        w.studio.choose(set([2]));
+        let before = doc(&w).clone();
+        w.frame(key(BOUNCE.1, BOUNCE.0));
+        let shown = w.shapes(vec![]);
+        assert!(shown.iter().any(|s|matches!(s,egui::Shape::Text(t) if t.galley.text().contains("final active Down Mixer"))));
+        w.frame(key(Button::Enter, Modifiers::NONE));
+        let status = wait(&mut w);
+        assert!(status.starts_with("Bounced"), "{status}");
+        let file = w
+            .studio
+            .path
+            .parent()
+            .unwrap()
+            .join("Bounced Files/Bed.wav");
+        let wave = hound::WavReader::open(&file)?;
+        assert_eq!((wave.spec().channels, wave.duration()), (2, 48000));
+        assert_eq!(&before, doc(&w));
+    }
+    Ok(())
+}
+#[test]
 fn the_mix_is_bounced_from_the_sources_in_the_dialog() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.rework("", |d, _, _| {
