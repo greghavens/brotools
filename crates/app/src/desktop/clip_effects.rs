@@ -323,6 +323,11 @@ impl Studio {
                 }
                 _ => {}
             }
+            if p.id == "key_source" {
+                ui.strong("Sidechain");
+                // Clips have no external key route.
+                continue;
+            }
             let old = editor.draft.value(p);
             let mut value = old;
             if p.choices.is_empty() {
