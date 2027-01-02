@@ -799,26 +799,35 @@ fn a_helper_that_has_ended_was_heard_to_its_last_word() -> Result<()> {
 #[test]
 fn nobody_is_heard_with_settings_from_before() -> Result<()> {
     let mut room = Room::new(3);
-    let hosting = Hosting::open(helper(), "test/half", RATE)?;
+    // A correctly opened instance may be ready whenever its settings match.
+    // Force an edit while each of the first three launches is still pending.
+    let steps = tempfile::tempdir()?;
+    let dir = steps.path();
+    let mut helper = helper();
+    helper
+        .env
+        .push(("BROTOOLS_TEST_OPEN_STEPS".into(), dir.as_os_str().into()));
+    let hosting = Hosting::open(helper, "test/half", RATE)?;
     hosting.set(LEVEL, 0.75)?;
-    // Something is edited again and again for as long as many openings take.
-    let (own, since) = (hosting.clone(), Instant::now());
-    let edits = thread::spawn(move || {
-        while since.elapsed() < Duration::from_millis(2000) {
-            for level in [0.75, 0.125] {
-                own.set(LEVEL, level).unwrap();
-                thread::sleep(Duration::from_micros(200));
-            }
-        }
-    });
-    let mut player = room.player(&hosting);
-    while since.elapsed() < Duration::from_millis(1800) {
-        assert!(!player.ready(), "it is heard after {:?}", since.elapsed());
-        thread::sleep(Duration::from_millis(1));
+    for i in 0..3 {
+        std::fs::File::create_new(dir.join(format!("hold-{i}")))?;
     }
-    edits.join().unwrap();
-    // It is not given up, and has the last of them from the first block on.
-    hosting.set(LEVEL, 0.25)?;
+    let mut player = room.player(&hosting);
+    for (i, level) in [0.125, 0.75, 0.25].into_iter().enumerate() {
+        let since = Instant::now();
+        let opening = dir.join(format!("opening-{i}"));
+        while !opening.try_exists()? {
+            assert!(!player.ready(), "stale instance ready before open {i}");
+            assert!(
+                since.elapsed() < Duration::from_secs(10),
+                "missing open {i}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        hosting.set(LEVEL, level)?;
+        assert!(!player.ready(), "pending helper {i} was heard");
+        std::fs::remove_file(dir.join(format!("hold-{i}")))?;
+    }
     assert!(until_ready(&player) < Duration::from_secs(5));
     let mut out = vec![];
     play(&mut player, &mut out, 12_000, 4.);
