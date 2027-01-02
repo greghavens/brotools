@@ -195,7 +195,44 @@ def clap_id(value):
     return value
 
 
-def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defaults=False):
+def export_balance(track):
+    """Replace only an isolated, enabled Bro Balance lane with standard Pan."""
+    inserts = track.get("inserts", [])
+    if not any(isinstance(item, dict) and item.get("plugin") == "balance" for item in inserts):
+        return
+    require(isinstance(inserts, list) and len(inserts) == 1 and track["balance"] == 0
+            and "midi" not in track and "pan" not in track,
+            "balance automation needs one Bro Balance on centered stereo audio")
+    insert = inserts[0]
+    params = insert.get("params", {})
+    moves = insert.get("moves", {})
+    require(insert.keys() - {"params", "bypass"} == {"plugin", "moves"}
+            and insert.get("bypass", False) is False
+            and isinstance(params, dict) and not params.keys() - {"position"}
+            and isinstance(moves, dict) and moves.keys() == {"position"}
+            and isinstance(moves["position"], list) and moves["position"],
+            "expected an active Bro Balance with only Position automation")
+    track["balance"] = params.get("position", 0)
+    track["balance_points"] = moves["position"]
+    del track["inserts"]
+
+
+def import_balance(track):
+    """Position is signed, its editable insert automation uses normalized values."""
+    points = track.pop("balance_points", None)
+    if not points:
+        return
+    require("inserts" not in track, "balance automation needs a stereo track without devices")
+    curve = [dict(frame=p["frame"], gain=float(normalized(p["balance"])), step=p["step"]) for p in points]
+    insert = dict(plugin="balance", moves=dict(position=curve))
+    if track["balance"]:
+        insert["params"] = dict(position=track["balance"])
+    track["balance"] = 0
+    track["inserts"] = [insert]
+
+
+def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defaults=False,
+           balance_lane=False):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
         result = dict(pairs)
@@ -221,7 +258,7 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defa
     tracks = []
     extra = {"midi", "gain_points", "mute_points"}
     formats = device_formats(vst3, clap_defaults)
-    if formats:
+    if formats or balance_lane:
         extra.add("inserts")
     if mono_pan or split_panners:
         extra.update({"pan", "pan_points"})
@@ -237,6 +274,8 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defa
                     and ((mono_pan and pan.keys() == {"left", "center"})
                          or (split_panners and pan.keys() == {"left", "right", "center"})),
                     "expected an enabled plain panner with a -3 dB center")
+        if balance_lane:
+            export_balance(track)
         if "midi" in track:
             require(track["clips"] == [] and isinstance(track["name"], str),
                     "expected a named instrument without audio")
@@ -380,6 +419,8 @@ def write_controls(track, lane, source, rate, ref, archive, remaining, formats):
         write_devices(channel, source["inserts"], ref, archive, remaining, "midi" in source, formats)
     if "pan" in source:
         channel.set("audioChannels", "1")
+    elif "balance_points" in source:
+        channel.set("audioChannels", "2")
     placement = ("pan", "Pan", None) if "pan" in source else ("balance", "Pan", 0)
     for key, tag, default in [("mute", "Mute", False), placement, ("gain", "Volume", 1)]:
         curve = source.get(key + "_points", [])
@@ -415,9 +456,12 @@ def write_controls(track, lane, source, rate, ref, archive, remaining, formats):
                 ET.SubElement(points, "RealPoint", time=time, value=normalized(point["left"]),
                               interpolation="hold" if point.get("step") else "linear")
             else:
+                limit = 1 if key == "balance" else 4
                 require(not point.keys() - {"gain", "frame", "step"}
-                        and type(point.get("gain")) in (float, int) and 0 <= point["gain"] <= 4
-                        and type(point.get("step", False)) is bool, "invalid volume point")
+                        and type(point.get("gain")) in (float, int) and 0 <= point["gain"] <= limit
+                        and type(point.get("step", False)) is bool, f"invalid {key} point")
+                if key == "balance":
+                    signed(point["gain"])
                 ET.SubElement(points, "RealPoint", time=time, value=str(point["gain"]),
                               interpolation="hold" if point.get("step") else "linear")
         require(curve[0]["frame"] == 0, "start automation at zero")
@@ -636,6 +680,8 @@ def write_project(dest, timeline, expected=None, sources=None, formats=()):
                         require(event.get("sha256", digest_hex) == digest_hex, "recording changed")
                         if sources and "pan" in sources[i - 1]:
                             require(channels == 1, "mono pan requires mono recordings")
+                        if sources and "balance_points" in sources[i - 1]:
+                            require(channels == 2, "balance automation requires stereo recordings")
                         require(start >= previous and offset + length <= frames
                                 and start + length <= 1 << 53, "overlap or invalid extent")
                         previous = start + length
@@ -968,10 +1014,11 @@ def join_panned_tracks(tracks, requested):
 
 def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False,
            split_balance=False, native_ids=False, join_panners=(), sample_balance=False, print_balance=False,
-           clap_defaults=False):
+           clap_defaults=False, balance_lane=False):
     """Only create a new directory. Never extract archive paths directly."""
     split_balance = split_balance or sample_balance
-    require(not (split_balance and print_balance), "choose split or printed balance")
+    require(sum((split_balance, print_balance, balance_lane)) <= 1,
+            "choose one stereo balance mode: split, print or editable lane")
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
         require(len(entries) == len(archive.infolist()) <= MAX_TRACKS * (11 if vst3 else 1) + 2, "unexpected entries")
@@ -1058,7 +1105,11 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
                 devices = (archive, entries, [3 << 20], instances, formats) if formats else None
                 for item, track, lane in zip(tracks, structure, lanes):
                     if len(track):
-                        item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan or bool(join_panners), split_balance or print_balance))
+                        item.update(read_controls(track, lane, doc["sample_rate"], devices,
+                                                  mono_pan or bool(join_panners),
+                                                  split_balance or print_balance or balance_lane))
+                        if balance_lane:
+                            import_balance(item)
                 if join_panners:
                     tracks = doc["tracks"] = join_panned_tracks(tracks, join_panners)
                 if split_balance:
@@ -1108,6 +1159,8 @@ if __name__ == "__main__":
     edits.add_argument("session", type=Path)
     edits.add_argument("project", type=Path)
     for command in (timeline, edits):
+        command.add_argument("--balance-lane", action="store_true",
+                             help="exchange stereo Pan automation as one editable Bro Balance insert")
         command.add_argument("--clap-defaults", action="store_true",
                              help="transfer trusted CLAP devices with default settings only, no state or automation")
         command.add_argument("--mono-pan", action="store_true",
@@ -1117,13 +1170,14 @@ if __name__ == "__main__":
         if args.action == "pack":
             pack(args.project, args.wavs)
         elif args.action == "export":
-            export(args.session, args.project, args.vst3, args.mono_pan, args.split_panners, args.clap_defaults)
+            export(args.session, args.project, args.vst3, args.mono_pan, args.split_panners,
+                   args.clap_defaults, args.balance_lane)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
                                getattr(args, "mono_pan", False), getattr(args, "split_balance", False), getattr(args, "native_ids", False),
                                getattr(args, "join_panners", ()), getattr(args, "sample_balance", False), getattr(args, "print_balance", False),
-                               getattr(args, "clap_defaults", False)):
+                               getattr(args, "clap_defaults", False), getattr(args, "balance_lane", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
