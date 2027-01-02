@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import struct
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
@@ -192,12 +193,71 @@ def boolean(text):
     return text in ("true", "1")
 
 
-def read_controls(track, lane, rate):
+def vst_state(payload, class_id):
+    """Decode the component and optional controller accepted by the native host."""
+    require(len(payload) >= 76 and payload[:8] == b"VST3\x01\0\0\0"
+            and payload[8:40].upper() == class_id.encode(), "VST3 preset class mismatch")
+    table, = struct.unpack_from("<q", payload, 40)
+    require(48 <= table <= len(payload) - 8 and payload[table:table + 4] == b"List",
+            "invalid preset table")
+    count, = struct.unpack_from("<i", payload, table + 4)
+    require(count in (1, 2) and table + 8 + 20 * count == len(payload),
+            "expected only VST3 component and optional controller")
+    pos = 48
+    for i, expected in enumerate((b"Comp", b"Cont")[:count]):
+        tag, offset, size = struct.unpack_from("<4sqq", payload, table + 8 + i * 20)
+        require(tag == expected and offset == pos and 0 < size <= table - pos,
+                "unsupported or overlapping VST3 chunks")
+        if i == 0:
+            component = size
+        pos += size
+    require(pos == table, "extra VST3 preset data")
+    return (b"VST3" + struct.pack("<I", component) + payload[48:table]).hex()
+
+
+def read_devices(devices, archive, entries, remaining):
+    node(devices, "Devices")
+    require(1 <= len(devices) <= 10, "expected one to ten VST3 effects")
+    inserts = []
+    for device in devices:
+        attrs = node(device, "Vst3Plugin",
+                     "id deviceName deviceID deviceRole deviceVendor pluginVersion loaded")
+        name = attrs["deviceName"]
+        require(attrs["deviceRole"] == "audioFX" and name.strip()
+                and attrs.get("loaded", "true") == "true", "expected available audio effects")
+        identity = uuid.UUID(attrs["deviceID"])
+        require(str(identity) == attrs["deviceID"].lower(), "expected a hyphenated VST3 UUID")
+        class_id = identity.hex.upper()
+        enabled, state = device
+        active = node(enabled, "Enabled", "id value")["value"]
+        ref = node(state, "State", "path external")
+        path = ref["path"]
+        require(not len(enabled) and not len(state) and ref.get("external") == "false"
+                and path in entries and path.lower().endswith(".vstpreset"),
+                "expected one embedded VST3 preset per effect")
+        remaining[0] -= archive.getinfo(path).file_size
+        require(remaining[0] >= 0, "combined presets exceed 3 MiB")
+        entries.remove(path)
+        kept = dict(format="vst3", id=class_id, name=name,
+                    state=vst_state(archive.read(path), class_id))
+        for attr, field in [("deviceVendor", "vendor"), ("pluginVersion", "version")]:
+            if attr in attrs:
+                kept[field] = attrs[attr]
+        inserts.append(dict(plugin="", foreign=kept, bypass=not boolean(active)))
+    return inserts
+
+
+def read_controls(track, lane, rate, devices=None):
     channel, = track
     node(channel, "Channel")
     controls = {}
     targets = {}
     for item in channel:
+        if item.tag == "Devices":
+            require(devices is not None and not controls and track.get("contentType") == "audio",
+                    "use --vst3 only for trusted audio tracks with VST3 effects")
+            controls["inserts"] = read_devices(item, *devices)
+            continue
         require(not len(item), "unexpected parameter content")
         if item.tag == "Mute":
             v = node(item, "Mute", "value id")
@@ -429,11 +489,11 @@ def note_track(name, clips, join=False):
                 midi=dict(format=1, ppq=960, events=events))
 
 
-def unpack(src, dest, timeline=False, join_notes=False):
+def unpack(src, dest, timeline=False, join_notes=False, vst3=False):
     """Only create a new directory. Never extract archive paths directly."""
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
-        require(len(entries) == len(archive.infolist()) <= MAX_TRACKS + 2, "unexpected entries")
+        require(len(entries) == len(archive.infolist()) <= MAX_TRACKS * (11 if vst3 else 1) + 2, "unexpected entries")
         require(sum(i.file_size for i in archive.infolist()) <= MAX_TOTAL + (4 << 20),
                 "archive too large")
         if "metadata.xml" in entries:
@@ -509,15 +569,16 @@ def unpack(src, dest, timeline=False, join_notes=False):
                     require(math.isfinite(duration) and abs(duration * rate - frames) < 0.5,
                             "clip length mismatch")
                 files.append(path)
-            require(not entries, "unexpected media or data")
             if timeline:
                 project = Path(work) / "Session.brotools"
                 doc = dict(version=1, sample_rate=next(iter(rates), 48000), tracks=tracks)
+                devices = (archive, entries, [3 << 20]) if vst3 else None
                 for item, track, lane in zip(tracks, structure, lanes):
                     if len(track):
-                        item.update(read_controls(track, lane, doc["sample_rate"]))
+                        item.update(read_controls(track, lane, doc["sample_rate"], devices))
                 project.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
                 files = [asset[0] for asset in assets.values()] + [project]
+            require(not entries, "unexpected media or data")
             dest.mkdir()
             # Never delete a published path. A failed link can leave complete
             # files in the new directory, but cannot replace an existing file.
@@ -538,6 +599,8 @@ if __name__ == "__main__":
     timeline = commands.add_parser("timeline", help="import whole-sample WAV edits and plain note tracks into a new session")
     timeline.add_argument("project", type=Path)
     timeline.add_argument("folder", type=Path)
+    timeline.add_argument("--vst3", action="store_true",
+                          help="restore embedded VST3 effects from trusted projects only")
     timeline.add_argument("--join-notes", action="store_true",
                           help="combine disjoint note clips per track, discarding clip boundaries")
     edits = commands.add_parser("export", help="write plain native WAV edits to DAWproject")
@@ -551,7 +614,7 @@ if __name__ == "__main__":
             export(args.session, args.project)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
-                               getattr(args, "join_notes", False)):
+                               getattr(args, "join_notes", False), getattr(args, "vst3", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
