@@ -1,6 +1,8 @@
 //! Pending Elastic Audio files made on the take-finishing worker.
 use super::*;
-use brotools_engine::{Elastic, Live, MediaPool, Take, Track, Watch, file_sha256, inspect_wav};
+use brotools_engine::{
+    Clips, Elastic, Live, MediaPool, Take, Track, Watch, file_sha256, inspect_wav,
+};
 
 struct Change {
     lane: Option<Lane>,
@@ -14,6 +16,7 @@ struct Change {
 pub(in crate::desktop) struct Rendered {
     inside: BTreeSet<usize>,
     changes: Vec<Change>,
+    groups: Vec<Clips>,
     files: Vec<NewFile>,
     issue: Option<String>,
     kept: Cell<bool>,
@@ -125,14 +128,70 @@ impl Lane {
 }
 
 fn eligible(lane: Option<Lane>, clip: &Clip) -> bool {
-    clip.props.groups.is_empty()
-        && !clip.props.lock.edit
+    clip.props.groups.is_empty() && editable(lane, clip)
+}
+
+fn editable(lane: Option<Lane>, clip: &Clip) -> bool {
+    !clip.props.lock.edit
         && !clip.props.lock.time
         && clip
             .props
             .warp
             .as_ref()
             .is_some_and(|w| w.live.is_none() && lane.is_none_or(|l| l.algorithm == w.how))
+}
+
+// Only contiguous trims of one render, grouped after the split. Check
+// the entire outer group, including members outside the selected track.
+fn compatible_group(doc: &Session, lane: Lane, members: &Clips) -> bool {
+    let t = lane.track;
+    if members.len() < 2
+        || lane.owner != t
+        || lane.partner.is_some()
+        || !doc.is_shown(t)
+        || members.iter().any(|&(row, _)| row != t)
+    {
+        return false;
+    }
+    let mut clips = members
+        .iter()
+        .map(|&(_, i)| &doc.tracks[t].clips[i])
+        .collect::<Vec<_>>();
+    clips.sort_by_key(|c| c.start);
+    let first = clips[0];
+    let [group] = first.props.groups.as_slice() else {
+        return false;
+    };
+    let span = first.span();
+    if group.pass.is_some()
+        || group.cut_from.is_some()
+        || group.frames != span.end.saturating_sub(span.start)
+    {
+        return false;
+    }
+    let mut end = span.start;
+    for c in clips {
+        if !editable(Some(lane), c)
+            || !c.props.ungrouped.is_empty()
+            || c.props.channel.is_some()
+            || c.holds_notes()
+            || c.props.groups != first.props.groups
+            || c.media != first.media
+            || c.sha256 != first.sha256
+            || c.right != first.right
+            || c.props.warp != first.props.warp
+            || c.frames == 0
+            || c.start != end
+            || first.offset.checked_add(end - span.start) != Some(c.offset)
+        {
+            return false;
+        }
+        let Some(next) = end.checked_add(c.frames) else {
+            return false;
+        };
+        end = next;
+    }
+    end == span.end
 }
 
 // Only replace both channels of one split stereo source. The original
@@ -207,7 +266,7 @@ impl Change {
         };
         clips
             .get(self.index)
-            .is_some_and(|c| c == &self.before && eligible(self.lane, c))
+            .is_some_and(|c| c == &self.before && editable(self.lane, c))
     }
 }
 
@@ -256,9 +315,28 @@ impl Rendered {
             .then_some((Some(lane), &track.clips))
         });
         let mut by_media = BTreeMap::<PathBuf, Vec<usize>>::new();
+        let mut checked = Clips::new();
+        let mut allowed = Clips::new();
         for (lane, clips) in lanes.chain([(None, &doc.loose)]) {
             for (i, c) in clips.iter().enumerate() {
-                if !eligible(lane, c) || lane.is_some_and(|l| !linked_source(&doc, l, i, &updates))
+                if !c.props.groups.is_empty() {
+                    let Some(l) = lane.filter(|l| l.owner == l.track && l.partner.is_none()) else {
+                        continue;
+                    };
+                    let at = (l.track, i);
+                    if !checked.contains(&at) {
+                        let members = doc.whole_clips(&[at].into())?;
+                        checked.extend(&members);
+                        if compatible_group(&doc, l, &members) {
+                            allowed.extend(&members);
+                            self.groups.push(members);
+                        }
+                    }
+                    if !allowed.contains(&at) {
+                        continue;
+                    }
+                } else if !eligible(lane, c)
+                    || lane.is_some_and(|l| !linked_source(&doc, l, i, &updates))
                 {
                     continue;
                 }
@@ -271,6 +349,9 @@ impl Rendered {
                 // The existing render supplies playback length, while all
                 // source coordinates and identities come from its warp.
                 let mut live = c.clone();
+                // Only the worker copy drops grouping for source remapping.
+                // Before and after snapshots keep all original anchors.
+                live.props.groups.clear();
                 let Some(map) = live.props.warp.as_mut() else {
                     continue;
                 };
@@ -321,6 +402,7 @@ impl Rendered {
                         scratch.clips.push(changed.clone());
                         scratch.clips.len() - 1
                     });
+                changed.props.groups.clone_from(&c.props.groups);
                 self.changes.push(Change {
                     lane,
                     index: i,
@@ -332,6 +414,15 @@ impl Rendered {
         }
         if scratch.clips.is_empty() {
             return Ok(());
+        }
+        let planned = self
+            .changes
+            .iter()
+            .filter_map(|c| c.lane.map(|l| (l.track, c.index)))
+            .collect::<Clips>();
+        self.groups.retain(|group| !group.is_disjoint(&planned));
+        if self.groups.iter().any(|g| !g.is_subset(&planned)) {
+            return Err("a complete clip group is required".into());
         }
         // Never publish a lone side if any later identity or length
         // check ruled out its partner. Both renders use the same ordered
@@ -401,6 +492,11 @@ impl Rendered {
         if inside != &self.inside
             || self.files.iter().any(|f| !f.ours(f))
             || self.changes.iter().any(|c| !c.current(doc))
+            || self.groups.iter().any(|g| {
+                g.first().is_none_or(|&at| {
+                    !doc.is_shown(at.0) || !doc.whole_clips(&[at].into()).is_ok_and(|now| &now == g)
+                })
+            })
         {
             return Err("The take or a rendered clip changed. Kept the original renders.".into());
         }
@@ -564,6 +660,79 @@ impl Rendered {
         let woven = Woven::from([(1, (old, Ok((fresh.clone(), made))))]);
         let inside = BTreeSet::from([1]);
         let prepare = |doc| Self::prepare(doc, &woven, &inside, project, &Reserved::default());
+        let mut grouped = before.clone();
+        grouped.loose.clear();
+        for track in &mut grouped.tracks {
+            if track.props.aside {
+                track.clips.clear();
+            }
+        }
+        grouped.tracks[2].clips.truncate(1);
+        let span = grouped.tracks[2].clips[0].span();
+        let half = span.start + (span.end - span.start) / 2;
+        grouped.separate_range(&[2].into(), span.start..half)?;
+        grouped.group_clips(&[2].into(), span.clone(), Some("Matched trims"))?;
+        let key = Clips::from([(2, 0)]);
+        let members = grouped.whole_clips(&key)?;
+        assert_eq!(members.len(), 2);
+        let pending_group = prepare(grouped.clone());
+        assert_eq!(
+            pending_group.groups.as_slice(),
+            std::slice::from_ref(&members)
+        );
+        assert_eq!(pending_group.files.len(), 1);
+        let path = pending_group.files[0].to_path_buf();
+        let mut placed = grouped.clone();
+        assert!(pending_group.stage(&mut placed, &inside)?);
+        assert_eq!(placed.whole_clips(&key)?, members);
+        for (_, i) in members {
+            let old = &grouped.tracks[2].clips[i];
+            let c = &placed.tracks[2].clips[i];
+            assert_ne!(c.media, old.media);
+            assert_eq!(c.media, placed.tracks[2].clips[0].media);
+            assert_eq!(c.props.groups, old.props.groups);
+            assert_eq!(
+                (c.start, c.frames, c.offset),
+                (old.start, old.frames, old.offset)
+            );
+            assert_eq!(c.props.warp.as_ref().unwrap().media, fresh.media);
+        }
+        placed.audition(project, &mut MediaPool::default())?;
+        for kind in 0..4 {
+            let mut blocked = grouped.clone();
+            let member = &mut blocked.tracks[2].clips[1];
+            match kind {
+                0 => member.props.lock.time = true,
+                1 => member.props.warp.as_mut().unwrap().cents += 1,
+                2 => blocked.group_clips(&[2].into(), span.clone(), Some("Nested"))?,
+                _ => {
+                    let additional = member.clone();
+                    blocked.tracks[0].clips.push(additional);
+                }
+            }
+            let previous = blocked.clone();
+            assert!(pending_group.stage(&mut blocked, &inside).is_err());
+            assert_eq!(previous, blocked);
+            let refused = prepare(blocked);
+            assert!(
+                refused.issue.is_none() && refused.files.is_empty() && refused.changes.is_empty()
+            );
+        }
+        drop(pending_group);
+        assert!(!path.exists());
+
+        let mut missing = grouped;
+        missing.tracks[2].clips[1].props.warp = None;
+        missing.loose.clone_from(&before.loose);
+        let untouched = missing.tracks[2].clips.clone();
+        let independent = prepare(missing.clone());
+        assert!(independent.groups.is_empty());
+        assert_eq!(independent.changes.len(), 1);
+        assert!(independent.stage(&mut missing, &inside)?);
+        assert_eq!(missing.tracks[2].clips, untouched);
+        assert_ne!(missing.loose[0].media, before.loose[0].media);
+        drop(independent);
+
         let ready = prepare(before.clone());
         assert_eq!(ready.changes.len(), 3);
         assert_eq!(ready.files.len(), 1);
