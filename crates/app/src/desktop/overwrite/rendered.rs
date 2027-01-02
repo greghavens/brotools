@@ -143,11 +143,11 @@ fn editable(lane: Option<Lane>, clip: &Clip) -> bool {
 
 // whole_clips intentionally walks current playlists only. A group moved
 // aside gets an independent ID in part_playlists. Only follow an ID used
-// exclusively by single-level members on one inactive lane. Reject copies
+// exclusively by members on one inactive lane. Reject copies
 // on other lanes and references retained for regroups or healed cuts.
 #[derive(Default)]
 struct GroupIndex {
-    inactive: BTreeMap<u32, Option<Clips>>,
+    inactive: BTreeMap<u32, Clips>,
     references: BTreeMap<u32, usize>,
 }
 
@@ -162,25 +162,15 @@ impl GroupIndex {
         for (lane, clips) in tracks.chain([(None, &doc.loose)]) {
             for (i, clip) in clips.iter().enumerate() {
                 let props = &clip.props;
+                if let Some(t) = lane
+                    && let Some(outer) = props.groups.first()
+                {
+                    index.inactive.entry(outer.id).or_default().insert((t, i));
+                }
                 for g in props.groups.iter().chain(&props.ungrouped) {
                     *index.references.entry(g.id).or_default() += 1;
                     if let Some(origin) = g.cut_from {
                         *index.references.entry(origin.id).or_default() += 1;
-                        index.inactive.insert(origin.id, None);
-                    }
-                    let entry = index
-                        .inactive
-                        .entry(g.id)
-                        .or_insert_with(|| Some(Clips::new()));
-                    if let Some(t) = lane
-                        && props.groups.len() == 1
-                        && props.ungrouped.is_empty()
-                        && let Some(members) = entry
-                        && members.first().is_none_or(|at| at.0 == t)
-                    {
-                        members.insert((t, i));
-                    } else {
-                        *entry = None;
                     }
                 }
             }
@@ -193,33 +183,40 @@ impl GroupIndex {
         if !doc.is_shown(lane.owner) {
             return None;
         }
-        if lane.owner == at.0 {
-            let members = doc.whole_clips(&[at].into()).ok()?;
-            // whole_clips follows only the outer key. A nested group can
-            // have a second reference on another lane or in regroup history.
-            // Require exclusive IDs both on the worker and before publishing.
-            if members.iter().all(|&(t, _)| t == at.0)
+        let inactive = lane.owner != at.0;
+        let members = if inactive {
+            let id = doc.tracks[at.0].clips.get(at.1)?.props.groups.first()?.id;
+            let members = self.inactive.get(&id)?;
+            if members.iter().any(|&(t, _)| t != at.0) {
+                return None;
+            }
+            members.clone()
+        } else {
+            doc.whole_clips(&[at].into()).ok()?
+        };
+        // whole_clips follows only the outer key. A nested group can
+        // have a second reference on another lane or in regroup history.
+        // Require exclusive IDs both on the worker and before publishing.
+        if inactive
+            || members.iter().all(|&(t, _)| t == at.0)
                 && members
                     .iter()
                     .any(|&(t, i)| doc.tracks[t].clips[i].props.groups.len() > 1)
-            {
-                let mut used = BTreeMap::<u32, usize>::new();
-                for &(t, i) in &members {
-                    for g in &doc.tracks[t].clips[i].props.groups {
-                        *used.entry(g.id).or_default() += 1;
-                    }
-                }
-                if used
-                    .iter()
-                    .any(|(id, n)| self.references.get(id) != Some(n))
-                {
-                    return None;
+        {
+            let mut used = BTreeMap::<u32, usize>::new();
+            for &(t, i) in &members {
+                for g in &doc.tracks[t].clips[i].props.groups {
+                    *used.entry(g.id).or_default() += 1;
                 }
             }
-            return Some(members);
+            if used
+                .iter()
+                .any(|(id, n)| self.references.get(id) != Some(n))
+            {
+                return None;
+            }
         }
-        let id = doc.tracks[at.0].clips.get(at.1)?.props.groups.first()?.id;
-        self.inactive.get(&id)?.clone()
+        Some(members)
     }
 }
 
