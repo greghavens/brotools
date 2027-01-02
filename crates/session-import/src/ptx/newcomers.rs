@@ -698,35 +698,50 @@ pub(super) fn verify_mono(seed_file: &str, out: &Rewritten, opened: &Session) ->
     let len = opened.tracks.len();
     if mixer.strips.len() != len
         || doc.tracks.len() != len
-        || doc.playlists.len() != len
         || out.numbers.len() != len
         || !desk::matches(mixer, &doc)
     {
         return Err(fail.into());
     }
     let mut ids = BTreeSet::new();
-    let mut lists = BTreeSet::new();
+    let mut first = 0;
     for (at, track) in opened.tracks.iter().enumerate() {
         let (row, own) = out.numbers[at];
         let Some((of, 0)) = known(Some(own)) else {
             return Err(fail.into());
         };
         let strip = &mixer.strips[at];
-        let [list] = doc.tracks[at].channels[..] else {
-            return Err(fail.into());
+        // Interleaved stereo joins onto its strip, consuming both
+        // audio origins. Mono stays at the cumulative channel index.
+        let channels = &doc.tracks[at].channels;
+        let expected = match channels.len() {
+            1 if strip.mono => origin(Origin::Audio, first),
+            2 if !strip.mono
+                && opened
+                    .tracks
+                    .iter()
+                    .filter(|t| t.name == track.name)
+                    .count()
+                    == 1 =>
+            {
+                origin(Origin::Strip, at)
+            }
+            _ => return Err(fail.into()),
         };
         if row != at
-            || track.origin != Some(origin(Origin::Audio, at))
+            || track.origin != Some(expected)
+            || width(track) != Ok(channels.len())
             || strip.kind != Kind::Audio
-            || !strip.mono
             || strip.name != track.name
             || strip.id == [0; 8]
             || !ids.insert(strip.id)
             || strip.id != add::identifier(&seed(seed_file, of))
-            || !lists.insert(list)
-            || doc.playlists.get(list).is_none_or(|p| p.name != track.name)
+            || channels.iter().enumerate().any(|(side, &list)| {
+                list != first + side || doc.playlists.get(list).is_none_or(|p| p.name != track.name)
+            })
             || save::find(&out.reopened.tracks, own).is_none_or(|t| {
                 t.name != track.name
+                    || width(t) != Ok(channels.len())
                     || t.routing != track.routing
                     || t.mute != track.mute
                     || t.props.comments != track.props.comments
@@ -735,6 +750,10 @@ pub(super) fn verify_mono(seed_file: &str, out: &Rewritten, opened: &Session) ->
         {
             return Err(fail.into());
         }
+        first += channels.len();
+    }
+    if first != doc.playlists.len() {
+        return Err(fail.into());
     }
     Ok(())
 }
