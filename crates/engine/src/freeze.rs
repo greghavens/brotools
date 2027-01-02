@@ -259,51 +259,75 @@ impl Session {
         {
             return None;
         }
-        let mut inputs = Vec::new();
-        let mut offsets = BTreeSet::new();
-        for (i, t) in self.tracks.iter().enumerate() {
-            let direct = t.routing.output.as_ref() == Some(&aux.name);
-            let sends = &t.routing.sends;
-            if !direct && !sends.iter().any(|send| send.bus == aux.name) {
-                continue;
-            }
-            // Freeze the source once. Its dry master feed and every send stay
-            // on that strip, including pre-fader sends on muted tracks.
-            if !sends.is_empty()
-                && (t.routing.output.is_some()
-                    || sends.iter().any(|s| {
-                        s.bus != aux.name
-                            || s.rides()
-                            || s.surround.is_some()
-                            || s.still.is_some()
-                            || !s.suspended.is_empty()
-                    }))
-            {
-                return None;
-            }
-            self.source(i).ok()?;
-            let delay = t.props.delay;
-            if t.kind() != Kind::Audio
-                || !simple(i, t)
-                || t.clips.is_empty()
-                || t.props.elastic.is_some()
-                || self.grouping.saturation.active(t)
-                || delay.offset_off
-                || delay.unreported
-                || delay.offset.unsigned_abs() > delay_limit(self.sample_rate) as u64
-                || !t.only_static_trim()
-            {
-                return None;
-            }
-            inputs.push(i);
-            offsets.insert(delay.offset);
+        if !self.mixed_offset_buses().contains(&bus) {
+            return None;
         }
-        let names = inputs
-            .iter()
-            .copied()
-            .chain([bus])
-            .map(|i| &self.tracks[i].name)
-            .collect::<BTreeSet<_>>();
+        // Follow the same edges as the delay warning, backwards. A stereo
+        // return keeps its own processing and delay line through the freeze.
+        let mut feeds = std::collections::BTreeMap::<_, Vec<usize>>::new();
+        for (i, t) in self.tracks.iter().enumerate() {
+            let sends = t.routing.sends.iter().map(|s| &s.bus);
+            for dest in sends.chain(&t.routing.output) {
+                feeds.entry(dest).or_default().push(i);
+            }
+        }
+        let mut todo = vec![bus];
+        let mut names = BTreeSet::new();
+        let mut inputs = Vec::new();
+        while let Some(index) = todo.pop() {
+            let name = &self.tracks[index].name;
+            if !names.insert(name) {
+                return None;
+            }
+            let mut upstream = feeds.remove(name)?;
+            upstream.dedup();
+            for i in upstream {
+                let t = self.source(i).ok()?;
+                let sends = &t.routing.sends;
+                let delay = t.props.delay;
+                if !simple(i, t)
+                    || delay.offset_off
+                    || delay.unreported
+                    || delay.offset.unsigned_abs() > delay_limit(self.sample_rate) as u64
+                {
+                    return None;
+                }
+                // Freeze the source once. Keep every dry path and pre/post tap.
+                if !sends.is_empty()
+                    && (t.routing.output.is_some()
+                        || sends.iter().any(|s| {
+                            &s.bus != name
+                                || s.rides()
+                                || s.surround.is_some()
+                                || s.still.is_some()
+                                || !s.suspended.is_empty()
+                        }))
+                {
+                    return None;
+                }
+                match t.kind() {
+                    Kind::Auxiliary
+                        if sends.is_empty()
+                            && t.clips.is_empty()
+                            && t.pan.is_none_or(|p| p.right.is_some())
+                            && t.inserts.iter().all(|s| s.key.is_none()) =>
+                    {
+                        todo.push(i)
+                    }
+                    Kind::Audio
+                        if !t.clips.is_empty()
+                            && t.props.elastic.is_none()
+                            && !self.grouping.saturation.active(t)
+                            && t.only_static_trim() =>
+                    {
+                        names.insert(&t.name);
+                        inputs.push(i);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        inputs.sort_unstable();
         if self
             .tracks
             .iter()
@@ -313,7 +337,7 @@ impl Session {
         {
             return None;
         }
-        (offsets.len() > 1).then_some(inputs)
+        (!inputs.is_empty()).then_some(inputs)
     }
     /// Render these tracks, each through its inserts or up to the one named,
     /// and play the audio in their place. Names in `reserved` belong to files
