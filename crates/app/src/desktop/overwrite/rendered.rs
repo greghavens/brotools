@@ -411,6 +411,48 @@ impl Rendered {
 
 #[cfg(test)]
 impl Rendered {
+    pub(in crate::desktop) fn check_grouped_peer(
+        before: &Session,
+        fresh: &Clip,
+        project: &Path,
+    ) -> Result<()> {
+        let old = before.tracks[3].clips[0].clone();
+        let made = Made {
+            layout: Some(Layout::Stereo),
+            files: vec![],
+            originals: vec![],
+            used: Cell::new(false),
+        };
+        let woven = Woven::from([(3, (old, Ok((fresh.clone(), made))))]);
+        let inside = BTreeSet::from([3]);
+        let prepare = |doc| Self::prepare(doc, &woven, &inside, project, &Reserved::default());
+        let ready = prepare(before.clone());
+        assert_eq!(ready.changes.len(), 2);
+        assert_eq!(ready.files.len(), 2);
+        let pending = ready
+            .files
+            .iter()
+            .map(|f| f.to_path_buf())
+            .collect::<Vec<_>>();
+        for peer in [1, 2] {
+            // Model a one-sided group membership, even if the editor
+            // normally adds the two sides together.
+            let mut grouped = before.clone();
+            grouped.tracks[peer].props.groups.insert(1);
+            assert!(Lane::resolve(&grouped, 3 - peer).is_none());
+            let previous = grouped.clone();
+            assert!(ready.stage(&mut grouped, &inside).is_err());
+            assert_eq!(grouped, previous);
+            let skipped = prepare(grouped);
+            assert!(
+                skipped.issue.is_none() && skipped.changes.is_empty() && skipped.files.is_empty()
+            );
+        }
+        drop(ready);
+        assert!(pending.iter().all(|p| !p.exists()));
+        Ok(())
+    }
+
     pub(in crate::desktop) fn check_refusals(
         before: &Session,
         fresh: &Clip,
