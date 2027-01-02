@@ -144,6 +144,64 @@ fn alternate_notes_rebuild_the_destination_sheet() -> Result<()> {
     );
     assert_eq!(doc.tracks[1].clips, before.tracks[1].clips);
     assert_eq!(notes(&before), [(0, 240, 60, 80)]);
+    // A bar at half speed has twice the samples but the same tick window.
+    let mut song = session(&[(0, 240, 60, 80)], &[]);
+    let mut slow = session(&[(1920, 2160, 75, 106)], &[event(2020, 0xb0, &[1, 44])])
+        .tracks
+        .remove(0);
+    slow.name = "Slow".into();
+    song.tracks.push(slow);
+    song.set_tempo(1920, Some(1_000_000))?;
+    for i in 0..2 {
+        song.show_note_clips(i, true)?;
+    }
+    song.settle_note_clips(None)?;
+    assert_eq!(
+        song.tracks[1].clips[0].frames,
+        song.tracks[0].clips[0].frames * 2
+    );
+    assert!(
+        song.matching_alternates((0, 0), Default::default())?
+            .is_empty()
+    );
+    let rules = brotools_engine::MatchCriteria {
+        time: brotools_engine::MatchTime::Any,
+        ..Default::default()
+    };
+    let project = std::path::Path::new("unused");
+    for (t, begin, key) in [(0, 0, 75), (1, 1920, 60)] {
+        let mut changed = song.clone();
+        let guide = &song.tracks[t].clips[0];
+        let choice = song.matching_alternates((t, 0), rules)?;
+        assert_eq!(choice.len(), 1);
+        let placed = choice[0].replacement(project)?;
+        assert_eq!((placed.start, placed.frames), (guide.start, guide.frames));
+        changed.tracks[t].clips[0] = placed;
+        changed.settle_note_clips(Some(&song))?;
+        assert_eq!(changed.tracks[1 - t], song.tracks[1 - t]);
+        let events = &changed.tracks[t].midi.as_ref().unwrap().events;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.tick == begin && e.status == 0x90 && e.data[0] == key)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.tick == begin + 240 && e.status == 0x80 && e.data[0] == key)
+        );
+        if t == 0 {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.tick == 100 && e.status == 0xb0 && e.data == [1, 44])
+            );
+        }
+    }
+    let original = song.clone();
+    song.split(1, 0, song.tracks[1].clips[0].start + 48000)?;
+    song.settle_note_clips(Some(&original))?;
+    assert!(song.matching_alternates((0, 0), rules)?.is_empty());
     Ok(())
 }
 #[test]
