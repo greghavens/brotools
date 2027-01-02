@@ -185,12 +185,13 @@ def separate_panners(work, tracks, sources, rate):
     return outputs, controls
 
 
-def device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state, bro_trim_gain):
+def device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state, bro_trim_gain, bro_trim_switches):
     """Treat a preset and an intentionally unset device as separate choices."""
-    require(not bro_trim_gain or bro_trim, "--bro-trim-gain requires --bro-trim")
+    require(not (bro_trim_gain or bro_trim_switches) or bro_trim, "Bro Trim automation requires --bro-trim")
     modes = (("vst3", True, vst3), ("vst3", False, vst3_defaults),
              ("clap", True, clap_state), ("clap", False, clap_defaults),
-             ("trim", False, bro_trim), ("trim", True, bro_trim_gain))
+             ("trim", False, bro_trim), ("trim", "gain", bro_trim_gain),
+             ("trim", "switches", bro_trim_switches))
     return {(fmt, state) for fmt, state, allowed in modes if allowed}
 
 
@@ -237,7 +238,8 @@ def import_balance(track):
 
 
 def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defaults=False,
-           balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False, bro_trim_gain=False):
+           balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False,
+           bro_trim_gain=False, bro_trim_switches=False):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
         result = dict(pairs)
@@ -262,7 +264,7 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defa
 
     tracks = []
     extra = {"midi", "gain_points", "mute_points"}
-    formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state, bro_trim_gain)
+    formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state, bro_trim_gain, bro_trim_switches)
     if formats or balance_lane:
         extra.add("inserts")
     if mono_pan or split_panners:
@@ -350,9 +352,15 @@ TRIM_CONTROLS = (
 )
 
 
-def trim_ref(track, slot):
+TRIM_SWITCHES = {"range": "IntegerPoint", "invert": "BoolPoint", "mute": "BoolPoint"}
+
+
+def trim_ref(track, slot, name, formats):
+    require(name == "gain" or name in TRIM_SWITCHES, "unsupported Bro Trim automation lane")
+    mode = "gain" if name == "gain" else "switches"
+    require(("trim", mode) in formats, f"confirm Bro Trim automation with --bro-trim-{mode}")
     require(re.fullmatch(r"t[1-9][0-9]{0,2}", track), "expected a native track ID")
-    return f"bro-trim-{track}-{slot}-gain"
+    return f"bro-trim-{track}-{slot}-{name}"
 
 
 def trim_db(position):
@@ -366,14 +374,19 @@ def trim_db(position):
         return format(db.normalize(), "f")
 
 
-def write_trim_gain(lane, rate, target, moves):
-    require(isinstance(moves, dict) and moves.keys() == {"gain"}
-            and isinstance(moves["gain"], list) and moves["gain"],
-            "only a nonempty Bro Trim gain lane can be exchanged")
-    points = ET.SubElement(lane, "Points", id=target + "-curve", timeUnit="seconds", unit="decibel")
+def trim_lane_attrs(target, name):
+    attrs = dict(id=target + "-curve", timeUnit="seconds")
+    if name == "gain":
+        attrs["unit"] = "decibel"
+    return attrs
+
+
+def write_trim_lane(lane, rate, target, name, curve):
+    require(isinstance(curve, list) and curve, "empty Bro Trim automation lane")
+    points = ET.SubElement(lane, "Points", **trim_lane_attrs(target, name))
     ET.SubElement(points, "Target", parameter=target)
     previous = None
-    for point in moves["gain"]:
+    for point in curve:
         require(isinstance(point, dict) and not point.keys() - {"frame", "gain", "step"}
                 and type(point.get("step", False)) is bool, "invalid Bro Trim point")
         frame = point["frame"]
@@ -381,33 +394,48 @@ def write_trim_gain(lane, rate, target, moves):
                 "expected ascending Bro Trim frames from zero")
         time = str(frame / rate)
         require(sample(time, rate) == frame, "cannot represent Bro Trim frame in seconds")
-        ET.SubElement(points, "RealPoint", time=time, value=trim_db(point["gain"]),
-                      interpolation="hold" if point.get("step") else "linear")
+        value = point["gain"]
+        if name == "gain":
+            ET.SubElement(points, "RealPoint", time=time, value=trim_db(value),
+                          interpolation="hold" if point.get("step") else "linear")
+        else:
+            require(point.get("step") is True and type(value) in (int, float) and value in (0, 1),
+                    "Bro Trim switches need held points at zero or one")
+            text = str(int(value)) if name == "range" else str(bool(value)).lower()
+            ET.SubElement(points, TRIM_SWITCHES[name], time=time, value=text)
         previous = frame
 
 
-def read_trim_gain(points, rate, target):
+def read_trim_lane(points, rate, target, name):
     attrs = node(points, "Points", "id timeUnit unit")
-    require(attrs == dict(id=target + "-curve", timeUnit="seconds", unit="decibel"),
-            "expected a Bro Trim gain lane in seconds and decibels")
+    require(attrs == trim_lane_attrs(target, name), "incorrect Bro Trim lane ID or units")
     curve = []
     for child in points[1:]:
-        p = node(child, "RealPoint", "time value interpolation")
-        method = p["interpolation"]
+        if name == "gain":
+            p = node(child, "RealPoint", "time value interpolation")
+            method = p["interpolation"]
+        else:
+            p = node(child, TRIM_SWITCHES[name], "time value")
+            method = "hold"
         frame = sample(p["time"], rate)
         require(not len(child) and method in ("hold", "linear") and str(frame / rate) == p["time"]
-                and (frame > curve[-1]["frame"] if curve else frame == 0), "invalid Bro Trim gain point")
+                and (frame > curve[-1]["frame"] if curve else frame == 0), "invalid Bro Trim point")
         text = p["value"]
+        if name in TRIM_SWITCHES:
+            choices = ("0", "1") if name == "range" else ("false", "true")
+            require(text in choices, "invalid Bro Trim switch point")
+            curve.append(dict(frame=frame, gain=choices.index(text), step=True))
+            continue
         require(re.fullmatch(r"-?[0-9]{1,2}(?:\.[0-9]{1,64})?", text), "invalid Bro Trim decibels")
         with localcontext() as ctx:
             ctx.prec = 80
             position = float((Decimal(text) + 96) / 108)
         require(trim_db(position) == text, "cannot preserve Bro Trim gain")
         curve.append(dict(frame=frame, gain=position, step=method == "hold"))
-    return dict(gain=curve)
+    return curve
 
 
-def write_trim(devices, insert, target):
+def write_trim(devices, insert, targets):
     params = insert.get("params", {})
     require(not insert.keys() - {"plugin", "params", "bypass", "moves"}
             and type(insert.get("bypass", False)) is bool
@@ -421,26 +449,27 @@ def write_trim(devices, insert, target):
         if tag == "RealParameter":
             require(-96 <= value <= 12, "invalid Bro Trim gain")
             text = str(float(value))
-            if target:
-                attrs = dict(attrs, id=target)
         else:
             require(value in (0, 1), "invalid Bro Trim switch")
             text = str(int(value)) if tag == "IntegerParameter" else str(bool(value)).lower()
+        if attrs["name"] in targets:
+            attrs = dict(attrs, id=targets[attrs["name"]])
         ET.SubElement(controls, tag, value=text, **attrs)
     ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
 
 
-def read_trim(device, target, trim_targets):
+def read_trim(device, track, slot, formats, trim_targets):
     require(node(device, "BuiltinDevice", " ".join(TRIM)) == TRIM, "unknown built-in device")
     controls, enabled = device
     node(controls, "Parameters")
     params = {}
-    automated = False
+    insert = dict(plugin="trim")
     for child, (tag, expected) in zip(controls, TRIM_CONTROLS, strict=True):
-        if tag == "RealParameter" and "id" in child.attrib:
-            require(target, "confirm Bro Trim gain automation with --bro-trim-gain")
+        if "id" in child.attrib:
+            name = expected["name"]
+            target = trim_ref(track, slot, name, formats)
             expected = dict(expected, id=target)
-            automated = True
+            trim_targets[target] = (insert, name)
         fields = node(child, tag, " ".join(expected) + " value").copy()
         text = fields.pop("value")
         require(not len(child) and fields == expected, "unsupported Bro Trim parameter")
@@ -456,9 +485,6 @@ def read_trim(device, target, trim_targets):
             params[expected["name"]] = value
     active = boolean(node(enabled, "Enabled", "value")["value"])
     require(not len(enabled), "expected a plain Bro Trim switch")
-    insert = dict(plugin="trim")
-    if automated:
-        trim_targets[target] = insert
     if params:
         insert["params"] = params
     if not active:
@@ -485,12 +511,15 @@ def write_devices(channel, inserts, ref, archive, remaining, notes, formats, lan
         if isinstance(insert, dict) and insert.get("plugin") == "trim":
             require(("trim", False) in formats and not (notes and i == 0),
                     "Bro Trim needs --bro-trim and an audio effect slot")
-            target = None
+            targets = {}
             if "moves" in insert:
-                require(("trim", True) in formats, "confirm Bro Trim gain automation with --bro-trim-gain")
-                target = trim_ref(f"t{ref}", i + 1)
-                write_trim_gain(lane, rate, target, insert["moves"])
-            write_trim(devices, insert, target)
+                moves = insert["moves"]
+                require(isinstance(moves, dict) and moves, "expected Bro Trim automation lanes")
+                for name, curve in moves.items():
+                    target = trim_ref(f"t{ref}", i + 1, name, formats)
+                    write_trim_lane(lane, rate, target, name, curve)
+                    targets[name] = target
+            write_trim(devices, insert, targets)
             continue
         require(isinstance(insert, dict) and insert.keys() - {"bypass"} == {"plugin", "foreign"}
                 and insert["plugin"] == "" and type(insert.get("bypass", False)) is bool,
@@ -672,8 +701,7 @@ def read_devices(devices, archive, entries, remaining, instances, formats, notes
         if device.tag == "BuiltinDevice":
             require(("trim", False) in formats and not (notes and not inserts),
                     "Bro Trim needs --bro-trim and an audio effect slot")
-            target = trim_ref(track_id, len(inserts) + 1) if ("trim", True) in formats else None
-            inserts.append(read_trim(device, target, trim_targets))
+            inserts.append(read_trim(device, track_id, len(inserts) + 1, formats, trim_targets))
             continue
         clap = device.tag == "ClapPlugin"
         has_state = any(child.tag == "State" for child in device)
@@ -781,7 +809,8 @@ def read_controls(track, lane, rate, devices=None, mono_pan=False, split_balance
         ref = node(target, "Target", "parameter")["parameter"]
         require(not len(target), "unexpected automation target data")
         if ref in trim_targets:
-            trim_targets.pop(ref)["moves"] = read_trim_gain(points, rate, ref)
+            insert, name = trim_targets.pop(ref)
+            insert.setdefault("moves", {})[name] = read_trim_lane(points, rate, ref, name)
             continue
         require(ref in targets, "unexpected or repeated automation target")
         key = targets.pop(ref)
@@ -811,7 +840,7 @@ def read_controls(track, lane, rate, devices=None, mono_pan=False, split_balance
                     "expected ascending point times starting at zero")
             curve.append(dict(frame=frame, **data))
         controls[key + "_points"] = curve
-    require(not trim_targets, "missing Bro Trim gain lane")
+    require(not trim_targets, "missing Bro Trim automation lane")
     return controls
 
 
@@ -1207,7 +1236,8 @@ def join_panned_tracks(tracks, requested):
 
 def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False,
            split_balance=False, native_ids=False, join_panners=(), sample_balance=False, print_balance=False,
-           clap_defaults=False, balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False, bro_trim_gain=False):
+           clap_defaults=False, balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False,
+           bro_trim_gain=False, bro_trim_switches=False):
     """Only create a new directory. Never extract archive paths directly."""
     split_balance = split_balance or sample_balance
     require(sum((split_balance, print_balance, balance_lane)) <= 1,
@@ -1227,7 +1257,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
         require(node(root, "Project", "version")["version"] == "1.0", "expected version 1.0")
         application, structure, arrangement = root
         app = node(application, "Application", "name version")
-        formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state, bro_trim_gain)
+        formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state, bro_trim_gain, bro_trim_switches)
         require(not (bro_trim or clap_state) or (timeline and app == {"name": "Bro Tools", "version": "1"}),
                 "use --bro-trim and --clap-state only with this helper's own exports")
         require(not native_ids or ((vst3 or vst3_defaults or clap_defaults or clap_state)
@@ -1253,7 +1283,9 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
                 require(t["id"] not in refs and node(lane, "Lanes", "track id")["track"] == t["id"],
                         "track reference mismatch")
                 refs.add(t["id"])
-                require(len(lane) == 1 or (len(track) and 2 <= len(lane) <= (14 if bro_trim_gain else 4)), "unexpected track lanes")
+                trim_lanes = int(bro_trim_gain) + (len(TRIM_SWITCHES) if bro_trim_switches else 0)
+                require(len(lane) == 1 or (len(track) and 2 <= len(lane) <= 4 + 10 * trim_lanes),
+                        "unexpected track lanes")
                 clips = lane[0]
                 node(clips, "Clips", "id")
                 if timeline and t["contentType"] == "notes":
@@ -1359,6 +1391,8 @@ if __name__ == "__main__":
                              help="transfer static Bro Trim settings only between this helper's own projects")
         command.add_argument("--bro-trim-gain", action="store_true",
                              help="also transfer gain automation for --bro-trim")
+        command.add_argument("--bro-trim-switches", action="store_true",
+                             help="transfer held range, polarity and mute points for --bro-trim")
         command.add_argument("--balance-lane", action="store_true",
                              help="exchange stereo Pan automation as one editable Bro Balance insert")
         command.add_argument("--vst3-defaults", action="store_true",
@@ -1375,7 +1409,8 @@ if __name__ == "__main__":
             pack(args.project, args.wavs)
         elif args.action == "export":
             export(args.session, args.project, args.vst3, args.mono_pan, args.split_panners,
-                   args.clap_defaults, args.balance_lane, args.vst3_defaults, args.bro_trim, args.clap_state, args.bro_trim_gain)
+                   args.clap_defaults, args.balance_lane, args.vst3_defaults, args.bro_trim, args.clap_state,
+                   args.bro_trim_gain, args.bro_trim_switches)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
@@ -1383,7 +1418,8 @@ if __name__ == "__main__":
                                getattr(args, "join_panners", ()), getattr(args, "sample_balance", False), getattr(args, "print_balance", False),
                                getattr(args, "clap_defaults", False), getattr(args, "balance_lane", False),
                                getattr(args, "vst3_defaults", False), getattr(args, "bro_trim", False),
-                               getattr(args, "clap_state", False), getattr(args, "bro_trim_gain", False)):
+                               getattr(args, "clap_state", False), getattr(args, "bro_trim_gain", False),
+                               getattr(args, "bro_trim_switches", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
