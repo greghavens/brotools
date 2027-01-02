@@ -473,7 +473,7 @@ fn stereo_tracks_join(song: &Path, audio: &Path, raw: &[u8]) {
     assert!(worst < 1e-4 && loudest > 0.01);
 }
 
-/// Moves every resting fader and turns the mutes around.
+/// Moves every resting fader and toggles each available mute.
 fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let project = song.with_extension("brotools");
     let doc = Document::decode(raw).unwrap();
@@ -499,7 +499,11 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
         if t.gain_points.is_empty() {
             // Down, since a strip with two different volumes may have no room above.
             t.gain = if t.gain > 1e-5 { t.gain * 0.5 } else { 1. };
-            t.mute = !t.mute;
+            // Native Master Faders have no mute. Adding one would force
+            // the reader to treat the strip as an auxiliary on reload.
+            if !t.is_master() {
+                t.mute = !t.mute;
+            }
             moved += 1;
         }
     }
@@ -513,6 +517,17 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
         assert!(name.is_some_and(off), "{line}");
     }
     assert_eq!(bytes.len(), raw.len());
+    let (again, _) = super::open(&bytes, audio, true, &project).unwrap();
+    for master in now.tracks.iter().filter(|t| t.is_master()) {
+        let after = again
+            .tracks
+            .iter()
+            .find(|t| t.origin == master.origin)
+            .unwrap();
+        assert!(after.is_master());
+        assert_eq!(after.routing, master.routing);
+        assert!(!after.mute);
+    }
 }
 /// Moves and renames every marker, and adds one.
 fn markers_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
