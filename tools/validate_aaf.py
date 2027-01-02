@@ -884,7 +884,7 @@ class RoundTrip(unittest.TestCase):
                     order = [17, left.slot_id] if issue == "reverse" else [left.slot_id, 17]
                     if issue == "wrong_slot":
                         order[1] = 18
-                    for event in comp.slots[0].segment.components[1:3]:
+                    for event in list(comp.slots[0].segment.components)[1:3]:
                         event["SourceMobSlotID"].value = 17 if issue == "order" else order[0]
                         event["MonoSourceSlotIDs"].value = order
                     # Keep an unselected reference to the original recording.
