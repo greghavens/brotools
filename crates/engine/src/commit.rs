@@ -95,8 +95,7 @@ impl Track {
             })
     }
 
-    /// Static Trim belongs to its individual input before the sum. A
-    /// send's separate master feed stays live and is diverted during print.
+    /// One immediate destination shared by the strip and its taps.
     fn print_destination(&self) -> Option<&String> {
         self.routing
             .output
@@ -105,9 +104,21 @@ impl Track {
     }
 
     fn simple_split_feed(&self) -> bool {
-        if self.routing.sends.is_empty() && self.inserts.is_empty() {
-            return true;
+        if self.kind() == Kind::Audio && self.inserts.is_empty() && self.routing.sends.is_empty() {
+            return !self.clips.is_empty();
         }
+        let allowed = match self.kind() {
+            Kind::Audio => !self.clips.is_empty() && self.only_static_trim(),
+            Kind::Auxiliary => {
+                self.clips.is_empty()
+                    && self.midi.is_none()
+                    && self.inserts.is_empty()
+                    && self.pan.is_none_or(|p| p.right.is_some())
+                    && self.routing.output.is_some()
+                    && self.routing.wide.is_none()
+            }
+            _ => false,
+        };
         let Some(parent) = self.print_destination() else {
             return false;
         };
@@ -119,7 +130,7 @@ impl Track {
                 && send.surround.is_none()
                 && send.still.is_none()
                 && send.suspended.is_empty()
-        }) && self.only_static_trim()
+        }) && allowed
             && self.routing.pair.is_none()
             && self.take.is_none()
             && self.props.groups.is_empty()
@@ -282,15 +293,7 @@ impl Session {
         {
             return None;
         }
-        let mut offsets = BTreeSet::new();
         let needed = self.feeding(job, false);
-        let nested = job.split
-            && needed
-                .iter()
-                .any(|&i| i != job.track && self.tracks[i].routing.auxiliary);
-        if nested && bus.routing.output.is_some() {
-            return None;
-        }
         for &i in &needed {
             if i == job.track {
                 continue;
@@ -306,32 +309,11 @@ impl Session {
                     .any(|s| s.bus == bus.name && s.rides())
                 || delay.offset_off
                 || delay.offset.unsigned_abs() > limit
-                || !nested
-                    && bus
-                        .props
-                        .delay
-                        .offset
-                        .checked_add(delay.offset)?
-                        .unsigned_abs()
-                        > limit
                 || job.split
-                    && (!match t.kind() {
-                        crate::Kind::Audio => !t.clips.is_empty(),
-                        crate::Kind::Auxiliary => {
-                            t.clips.is_empty()
-                                && t.midi.is_none()
-                                && t.inserts.is_empty()
-                                && t.pan.is_none_or(|p| p.right.is_some())
-                                && t.routing.output.is_some()
-                                && t.routing.wide.is_none()
-                                && t.props.groups.is_empty()
-                                && t.props.within.is_none()
-                                && t.routing.pair.is_none()
-                                && t.take.is_none()
-                        }
-                        _ => false,
-                    } || !t.simple_split_feed()
-                        || (!t.inserts.is_empty() || !t.routing.sends.is_empty())
+                    && (!t.simple_split_feed()
+                        || (t.routing.auxiliary
+                            || !t.inserts.is_empty()
+                            || !t.routing.sends.is_empty())
                             && bus.routing.output.is_some()
                         || self.source(i).is_err()
                         || self.grouping.saturation.active(t)
@@ -345,20 +327,26 @@ impl Session {
             {
                 return None;
             }
-            offsets.insert(delay.offset);
-            if !job.split && offsets.len() > 1 {
-                return None;
-            }
         }
-        if nested {
-            offsets.clear();
-            for offset in self.split_feeds(job.track, &needed)?.into_values() {
-                if offset.unsigned_abs() > limit
-                    || bus.props.delay.offset.checked_add(offset)?.unsigned_abs() > limit
-                {
-                    return None;
-                }
-                offsets.insert(offset);
+        let offsets = if job.split {
+            self.split_feeds(job.track, &needed)?
+                .into_values()
+                .collect::<BTreeSet<_>>()
+        } else {
+            needed
+                .iter()
+                .filter(|&&i| i != job.track)
+                .map(|&i| self.tracks[i].props.delay.offset)
+                .collect::<BTreeSet<_>>()
+        };
+        if !job.split && offsets.len() > 1 {
+            return None;
+        }
+        for &offset in &offsets {
+            if offset.unsigned_abs() > limit
+                || bus.props.delay.offset.checked_add(offset)?.unsigned_abs() > limit
+            {
+                return None;
             }
         }
         Some(offsets)
