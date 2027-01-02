@@ -248,6 +248,9 @@ impl What {
     }
     pub(super) fn plug_reads(self, track: &Track, spot: f32) -> String {
         match self {
+            Self::Room(_, Axis::Object) => {
+                return if spot >= 0.5 { "Object" } else { "Bus" }.into();
+            }
             Self::Room(_, Axis::Front) => return tracks::pan_text(1. - 2. * spot),
             Self::Room(_, Axis::Depth) => return format!("{:.0} %", 200. * spot - 100.),
             Self::Room(..) => return format!("{:.0} %", 100. * spot),
@@ -265,7 +268,7 @@ impl What {
             return Some(Line::Spot(Spots {
                 rest: own.spot(axis),
                 points: own.line(axis),
-                switch: false,
+                switch: axis == Axis::Object,
             }));
         }
         let (insert, p) = self.plug(track)?;
