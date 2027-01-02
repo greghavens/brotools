@@ -1105,8 +1105,10 @@ fn hosted_peer_keeps_static_balance_alone_or_with_trim_in_either_order() -> Resu
     verify_hosted_pair(&[1, 2], 0, true, Peer::BalanceFirst)
 }
 #[test]
-fn moving_trim_follows_the_uninterrupted_gain_on_a_longest_hosted_peer() -> Result<()> {
-    verify_hosted_pair(&[2, 1], 0, false, Peer::Moving)?;
+fn moving_trim_follows_the_uninterrupted_gain_on_either_hosted_peer() -> Result<()> {
+    verify_hosted_pair(&[2, 1], 0, true, Peer::Moving)?;
+    verify_hosted_pair(&[1, 2], 1, true, Peer::Switches)?;
+    verify_hosted_pair(&[2, 1], 0, false, Peer::Seeking)?;
     verify_hosted_pair(&[2, 1], 1, false, Peer::Seeking)?;
     verify_hosted_pair(&[2, 1], 1, true, Peer::Switches)?;
     verify_hosted_pair(&[2, 1], 1, true, Peer::Moving)
@@ -1290,10 +1292,7 @@ fn verify_hosted_pair(
     plugs.still(true);
     assert!(desk.studio.hosted_edit(&append).is_none());
     plugs.still(false);
-    if moving && counts[1 - target] < count {
-        assert!(desk.studio.hosted_edit(&append).is_none());
-        return Ok(());
-    }
+    let shorter_ride = moving && counts[1 - target] < count;
     assert!(desk.studio.hosted_edit(&append).is_some());
     if balance.is_some() {
         let other = 1 - target;
@@ -1389,7 +1388,7 @@ fn verify_hosted_pair(
             desk.studio.playback.as_mut().unwrap().linear_delay = other;
             assert!(desk.studio.hosted_edit(&append).is_none());
         }
-        if balance.is_some() && counts[1 - target] < count {
+        if counts[1 - target] < count {
             // The scalar slots sit before the final pad. Their local
             // delay alone can never certify the transport's full delay.
             let shorter =
@@ -1525,17 +1524,26 @@ fn verify_hosted_pair(
                 sought = Some(heard);
             }
             assert!(heard < 4 * RATE as usize, "replacement never started");
+            // Force the shorter path's first Trim input 13 frames inside
+            // a callback, then finish the full warm-up at a block boundary.
+            let frames = if shorter_ride && warmed == 256 {
+                243
+            } else if shorter_ride && warmed == delay - 13 {
+                13
+            } else {
+                256
+            };
             let out = desk.rig.turn(
                 |out, time, now| {
-                    desk.ends
-                        .borrow_mut()
-                        .0
-                        .as_mut()
-                        .unwrap()
-                        .render(out, time, now)
+                    desk.ends.borrow_mut().0.as_mut().unwrap().render(
+                        &mut out[..frames * 4],
+                        time,
+                        now,
+                    )
                 },
                 |_, _, _| {},
             );
+            let out = &out[..frames * 4];
             if sought == Some(heard) {
                 assert!(!new.begun.load(Acquire));
                 assert_eq!(old.reached() as usize, SEEK + out.len() / 4);
@@ -1582,8 +1590,8 @@ fn verify_hosted_pair(
                 assert_eq!(warmed, delay);
                 joined += 1;
             } else if all_processing && sought.is_none() {
-                // Each test helper adds 1,536 frames, exactly six simulated
-                // device blocks. The old mix still plays throughout.
+                // Each test helper adds 1,536 frames. The old mix still
+                // plays throughout, even with partial device blocks.
                 assert!(first.iter().all(|client| client.is_processing()));
                 warmed += out.len() / 4;
             }
