@@ -47,6 +47,15 @@ fn a_tone_goes_up_an_octave_and_keeps_its_length() -> Result<()> {
     // A part of the recording, somewhere in the session.
     let clip = &mut doc.tracks[0].clips[0];
     (clip.start, clip.offset, clip.frames) = (7_000, 20_000, 48_000);
+    // Settings are metadata even when a new recording is rendered for pitch.
+    let mut tuner = brotools_engine::plugins::Insert::new("tuner");
+    tuner.params.insert("a440".into(), 442.);
+    let mut amp = brotools_engine::plugins::Insert::new("amp");
+    amp.params.insert("voice".into(), 3.);
+    doc.tracks[0].inserts = vec![tuner, amp];
+    let rows = [doc.tracks[0].clips[0].row()].into();
+    doc.store_listed_rig(&rows, 0)?;
+    doc.tracks[0].inserts.clear();
     let start = doc.clone();
     let mut pool = MediaPool::default();
     let mut tune = |doc: &mut Session, cents, frames| {
@@ -69,6 +78,8 @@ fn a_tone_goes_up_an_octave_and_keeps_its_length() -> Result<()> {
                 (7_000, frames, cents)
             );
             assert!((clip.recorded() - 48_000.).abs() < 1.);
+            assert_eq!(clip.props.amp.as_ref().unwrap()["voice"], 3.);
+            assert_eq!(clip.props.pedals[0].params["a440"], 442.);
             let all = open_audio(&dir.path().join(&clip.media))?.into_samples::<f32>();
             let all = all.collect::<std::result::Result<Vec<_>, _>>()?;
             let from = clip.offset as usize;
