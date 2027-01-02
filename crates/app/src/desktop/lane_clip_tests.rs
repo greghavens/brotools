@@ -1057,6 +1057,30 @@ fn the_end_of_a_range_in_a_lane_goes_on_with_every_nudge() -> Result<()> {
     Ok(())
 }
 #[test]
+fn surround_rotation_lanes_are_stereo_only_and_undo_each_drag() -> Result<()> {
+    use brotools_engine::{Axis, Surround};
+    let mut w = window(&[])?;
+    w.studio.doc.as_mut().unwrap().tracks[0].props.surround = Some(Box::new(Surround::default()));
+    let before = doc(&w).clone();
+    let mut mono = before.tracks[0].clone();
+    mono.pan.as_mut().unwrap().right = None;
+    for axis in [Axis::Yaw, Axis::Roll] {
+        let what = What::Room(None, axis);
+        assert!(what.has_lane(&before.tracks[0]));
+        assert!(!what.has_lane(&mono));
+        for spot in [0.25, 0.75] {
+            w.studio.turn_control(0, what, spot)?;
+            w.studio.mix();
+        }
+        w.studio.rest_mix();
+        let pan = doc(&w).tracks[0].props.surround.as_ref().unwrap();
+        near(if axis == Axis::Yaw { pan.yaw } else { pan.roll }, 90.);
+        act(&mut w, Action::Undo(false));
+        assert_eq!(doc(&w), &before);
+    }
+    Ok(())
+}
+#[test]
 fn a_manual_width_drag_settles_once() -> Result<()> {
     use brotools_engine::{Axis, Surround};
     let mut w = window(&[])?;
