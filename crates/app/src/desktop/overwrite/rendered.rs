@@ -1,7 +1,7 @@
 //! Pending Elastic Audio files made on the take-finishing worker.
 use super::*;
 use brotools_engine::{
-    Clips, Elastic, Live, MediaPool, Take, Track, Watch, file_sha256, inspect_wav,
+    ClipGroup, Clips, Elastic, Live, MediaPool, Take, Track, Watch, file_sha256, inspect_wav,
 };
 
 struct Change {
@@ -146,9 +146,12 @@ fn editable(lane: Option<Lane>, clip: &Clip) -> bool {
 // exclusively by single-level members on one inactive lane. Reject copies
 // on other lanes and references retained for regroups or healed cuts.
 #[derive(Default)]
-struct InactiveGroups(BTreeMap<u32, Option<Clips>>);
+struct GroupIndex {
+    inactive: BTreeMap<u32, Option<Clips>>,
+    references: BTreeMap<u32, usize>,
+}
 
-impl InactiveGroups {
+impl GroupIndex {
     fn collect(doc: &Session) -> Self {
         let mut index = Self::default();
         let tracks = doc
@@ -160,10 +163,15 @@ impl InactiveGroups {
             for (i, clip) in clips.iter().enumerate() {
                 let props = &clip.props;
                 for g in props.groups.iter().chain(&props.ungrouped) {
+                    *index.references.entry(g.id).or_default() += 1;
                     if let Some(origin) = g.cut_from {
-                        index.0.insert(origin.id, None);
+                        *index.references.entry(origin.id).or_default() += 1;
+                        index.inactive.insert(origin.id, None);
                     }
-                    let entry = index.0.entry(g.id).or_insert_with(|| Some(Clips::new()));
+                    let entry = index
+                        .inactive
+                        .entry(g.id)
+                        .or_insert_with(|| Some(Clips::new()));
                     if let Some(t) = lane
                         && props.groups.len() == 1
                         && props.ungrouped.is_empty()
@@ -186,11 +194,66 @@ impl InactiveGroups {
             return None;
         }
         if lane.owner == at.0 {
-            return doc.whole_clips(&[at].into()).ok();
+            let members = doc.whole_clips(&[at].into()).ok()?;
+            // whole_clips follows only the outer key. A nested group can
+            // have a second reference on another lane or in regroup history.
+            // Require exclusive IDs both on the worker and before publishing.
+            if members.iter().all(|&(t, _)| t == at.0)
+                && members
+                    .iter()
+                    .any(|&(t, i)| doc.tracks[t].clips[i].props.groups.len() > 1)
+            {
+                let mut used = BTreeMap::<u32, usize>::new();
+                for &(t, i) in &members {
+                    for g in &doc.tracks[t].clips[i].props.groups {
+                        *used.entry(g.id).or_default() += 1;
+                    }
+                }
+                if used
+                    .iter()
+                    .any(|(id, n)| self.references.get(id) != Some(n))
+                {
+                    return None;
+                }
+            }
+            return Some(members);
         }
         let id = doc.tracks[at.0].clips.get(at.1)?.props.groups.first()?.id;
-        self.0.get(&id)?.clone()
+        self.inactive.get(&id)?.clone()
     }
+}
+
+// On one row every trim has the same source zero. Check each nested
+// span in recording samples, where group.start is measured. The outer
+// coverage, offset alignment and identical render are checked below.
+fn complete_subgroups(clips: &[&Clip], outer: &ClipGroup) -> bool {
+    let mut covered = BTreeMap::<u32, (&ClipGroup, u32, u64)>::new();
+    for c in clips {
+        let mut parent = outer.id;
+        for g in c.props.groups.iter().skip(1) {
+            if g.id == outer.id || g.cut_from.is_some() || g.pass.is_some() {
+                return false;
+            }
+            let Ok(start) = u64::try_from(g.start) else {
+                return false;
+            };
+            let (first, owner, next) = covered.entry(g.id).or_insert((g, parent, start));
+            if *first != g || *owner != parent || *next != c.offset {
+                return false;
+            }
+            let Some(end) = c.offset.checked_add(c.frames) else {
+                return false;
+            };
+            *next = end;
+            parent = g.id;
+        }
+    }
+    covered.values().all(|(g, _, end)| {
+        u64::try_from(g.start)
+            .ok()
+            .and_then(|start| start.checked_add(g.frames))
+            == Some(*end)
+    })
 }
 
 // The editor makes one outer group and one subgroup per lane for a
@@ -221,7 +284,7 @@ fn compatible_group(doc: &Session, members: &Clips, recording: &BTreeSet<usize>)
         clips.sort_by_key(|c| c.start);
         let first = clips[0];
         let group = match first.props.groups.as_slice() {
-            [group] if !multi => group,
+            [group, ..] if !multi && complete_subgroups(&clips, group) => group,
             [outer, inner]
                 if multi
                     && outer.id != inner.id
@@ -262,7 +325,8 @@ fn compatible_group(doc: &Session, members: &Clips, recording: &BTreeSet<usize>)
                 || !c.props.ungrouped.is_empty()
                 || c.props.channel.is_some()
                 || c.holds_notes()
-                || c.props.groups != first.props.groups
+                || c.props.groups.first() != Some(group)
+                || (multi && c.props.groups != first.props.groups)
                 || c.media != first.media
                 || c.sha256 != first.sha256
                 || c.right != first.right
@@ -408,7 +472,7 @@ impl Rendered {
             .then_some((Some(lane), &track.clips))
         });
         let mut by_media = BTreeMap::<PathBuf, Vec<usize>>::new();
-        let inactive = InactiveGroups::collect(&doc);
+        let index = GroupIndex::collect(&doc);
         let mut checked = Clips::new();
         let mut allowed = Clips::new();
         for (lane, clips) in lanes.chain([(None, &doc.loose)]) {
@@ -419,7 +483,7 @@ impl Rendered {
                     };
                     let at = (l.track, i);
                     if !checked.contains(&at) {
-                        let Some(members) = inactive.members(&doc, at) else {
+                        let Some(members) = index.members(&doc, at) else {
                             continue;
                         };
                         checked.extend(&members);
@@ -585,11 +649,11 @@ impl Rendered {
         if self.changes.is_empty() {
             return Ok(false);
         }
-        let inactive = (!self.groups.is_empty()).then(|| InactiveGroups::collect(doc));
+        let groups = (!self.groups.is_empty()).then(|| GroupIndex::collect(doc));
         if inside != &self.inside
             || self.files.iter().any(|f| !f.ours(f))
             || self.changes.iter().any(|c| !c.current(doc))
-            || inactive.is_some_and(|index| {
+            || groups.is_some_and(|index| {
                 self.groups
                     .iter()
                     .any(|g| g.first().and_then(|&at| index.members(doc, at)).as_ref() != Some(g))
@@ -801,7 +865,10 @@ impl Rendered {
             match kind {
                 0 => member.props.lock.time = true,
                 1 => member.props.warp.as_mut().unwrap().cents += 1,
-                2 => blocked.group_clips(&[2].into(), span.clone(), Some("Nested"))?,
+                2 => {
+                    blocked.group_clips(&[2].into(), span.clone(), Some("Nested"))?;
+                    blocked.tracks[2].clips[1].props.groups.pop();
+                }
                 _ => {
                     let additional = member.clone();
                     blocked.tracks[0].clips.push(additional);
