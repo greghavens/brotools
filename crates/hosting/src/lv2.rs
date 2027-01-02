@@ -230,7 +230,7 @@ impl Bundle {
         // final sheet to the same limits as ordinary bundle documents.
         let index = self.remaining.sheet(parent, bundle, file).ok()??;
         self.remaining
-            .forwarded(parent, bundle, &index, preset, uri)
+            .forwarded(parent, bundle, index, preset, uri, None)
             .ok()?
     }
     /// It may be a link out of the bundle, as the program of any other format may. What
@@ -499,39 +499,53 @@ impl AssetBudget {
         }))
     }
 
-    // Exactly one forwarding index. The state sheet itself must be final.
+    // Read one unambiguous chain within the listing or restore budget.
+    // Each index has its own subject and relative path context. Bind every
+    // intermediate document, in order, before the final sheet and asset.
     fn forwarded(
         &mut self,
         parent: &Path,
         bundle: &str,
-        index: &Sheet,
+        mut index: Sheet,
         preset: &Term,
         uri: &str,
+        mut digest: Option<&mut sha2::Sha256>,
     ) -> Result<Option<Sheet>> {
-        let Some(next) = forwarding_link(&index.facts, preset, uri) else {
-            return Ok(None);
-        };
-        let file = match index.file.rsplit_once('/') {
-            Some((dir, _)) => format!("{dir}/{next}"),
-            None => next.to_string(),
-        };
-        if !direct(&file, 4096, 32) || file.eq_ignore_ascii_case(&index.file) {
-            return Ok(None);
+        use sha2::Digest;
+        let mut seen = BTreeSet::from([index.file.to_ascii_lowercase()]);
+        loop {
+            let Some(next) = forwarding_link(&index.facts, preset, uri) else {
+                return Ok(None);
+            };
+            let file = match index.file.rsplit_once('/') {
+                Some((dir, _)) => format!("{dir}/{next}"),
+                None => next.to_string(),
+            };
+            if !direct(&file, 4096, 32) || !seen.insert(file.to_ascii_lowercase()) {
+                return Ok(None);
+            }
+            if let Some(hash) = digest.as_deref_mut() {
+                hash.update((index.text.len() as u64).to_le_bytes());
+                hash.update(index.text.as_bytes());
+            }
+            let Some(sheet) = self.sheet(parent, bundle, &file)? else {
+                return Ok(None);
+            };
+            if sheet.facts.of(preset, SEE_ALSO).next().is_some() {
+                index = sheet;
+                continue;
+            }
+            let facts = &sheet.facts;
+            if facts.explicit_base
+                || !facts.is_a(preset, PRESET)
+                || !applies(facts, preset, uri)
+                || !labelled(facts, preset)
+                || !matches!(single(facts.of(preset, STATE)), Some(Term::Blank(_)))
+            {
+                return Ok(None);
+            }
+            return Ok(Some(sheet));
         }
-        let Some(sheet) = self.sheet(parent, bundle, &file)? else {
-            return Ok(None);
-        };
-        let facts = &sheet.facts;
-        if facts.explicit_base
-            || !facts.is_a(preset, PRESET)
-            || !applies(facts, preset, uri)
-            || !labelled(facts, preset)
-            || facts.of(preset, SEE_ALSO).next().is_some()
-            || !matches!(single(facts.of(preset, STATE)), Some(Term::Blank(_)))
-        {
-            return Ok(None);
-        }
-        Ok(Some(sheet))
     }
 
     // The manifest ordinal alone can select a forwarding index. Keep
@@ -601,11 +615,11 @@ impl AssetBudget {
                 if forwarding_link(&facts, preset, uri).is_none() {
                     return Ok(None);
                 }
-                let Some(leaf) = self.forwarded(parent, bundle, &selected, preset, uri)? else {
+                let Some(leaf) =
+                    self.forwarded(parent, bundle, selected, preset, uri, Some(&mut hash))?
+                else {
                     return Ok(None);
                 };
-                hash.update((selected.text.len() as u64).to_le_bytes());
-                hash.update(selected.text.as_bytes());
                 selected = leaf;
             }
             let body = &selected.facts;
@@ -1148,7 +1162,7 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
 }
 
 #[test]
-fn indexed_sibling_stops_at_one_forwarding_sheet() -> Result<()> {
+fn indexed_sibling_verifies_every_forwarding_sheet() -> Result<()> {
     use std::{ffi::CString, fs};
     let home = tempfile::tempdir()?;
     let plugin = home.path().join("Unit.lv2");
@@ -1228,7 +1242,43 @@ fn indexed_sibling_stops_at_one_forwarding_sheet() -> Result<()> {
         assert!(capture(&mut AssetBudget::default())?.is_none(), "{wrong}");
         assert!(restore(&mut AssetBudget::default()).is_err());
     }
-    fs::write(&leaf, state)?;
+    fs::write(&leaf, &state)?;
+    // Changing just the route invalidates the previous record even when
+    // it still ends at exactly the same document and audio.
+    let group = bank.join("Bank/group.ttl");
+    let next = link("group.ttl");
+    fs::write(&middle, &next)?;
+    fs::write(&group, &index)?;
+    let total = bytes + next.len() as u64;
+    let mut complete = AssetBudget {
+        files: 5,
+        bytes: total,
+    };
+    let nested = capture(&mut complete)?.ok_or("missing nested bank")?;
+    assert_eq!((complete.files, complete.bytes), (0, 0));
+    assert!(restore(&mut AssetBudget::default()).is_err());
+    let reopen = |b: &mut AssetBudget| b.resolve_preset(&plugin, uri, key, &nested);
+    assert_eq!(
+        reopen(&mut AssetBudget::default())?,
+        full.as_bytes_with_nul()
+    );
+    for (files, bytes) in [(4, total), (5, total - 1)] {
+        assert!(capture(&mut AssetBudget { files, bytes })?.is_none());
+        assert!(reopen(&mut AssetBudget { files, bytes }).is_err());
+    }
+    for wrong in [
+        link("index.ttl"),
+        link("GROUP.ttl"),
+        format!("{next}\n{state}"),
+        index.replace(uri, "urn:test:another"),
+    ] {
+        fs::write(&group, wrong)?;
+        assert!(capture(&mut AssetBudget::default())?.is_none());
+        assert!(reopen(&mut AssetBudget::default()).is_err());
+    }
+    fs::write(&group, format!("{index}\n# changed"))?;
+    assert!(reopen(&mut AssetBudget::default()).is_err());
+    fs::write(&middle, &index)?;
     #[cfg(unix)]
     for path in [&middle, &leaf] {
         let actual = path.with_extension("original");
