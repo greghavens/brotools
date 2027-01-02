@@ -20,6 +20,8 @@ pub enum Literal {
     Language,
     Bare,
     Typed(Arc<str>),
+    /// A local atom:Path uses the directory of its declaring document.
+    LocalPath(Arc<str>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -388,7 +390,11 @@ impl<'a> Reader<'a> {
                     self.full(&name)?
                 }
             };
-            Literal::Typed(self.facts.name(&uri)?)
+            if uri == "http://lv2plug.in/ns/ext/atom#Path" && self.base.is_empty() {
+                Literal::LocalPath(self.facts.name(self.file)?)
+            } else {
+                Literal::Typed(self.facts.name(&uri)?)
+            }
         } else {
             Literal::Plain
         };
