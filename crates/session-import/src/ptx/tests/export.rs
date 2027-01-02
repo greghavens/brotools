@@ -204,6 +204,55 @@ fn a_session_becomes_a_new_ptx_session() {
     );
     // Without a pan it was three decibels louder than one in the center.
     assert!((there.tracks[0].gain - 1.4125).abs() < 0.01);
+    // Two existing mono rows have separate strip IDs, playlists and
+    // outputs. Renaming one must not transfer either row's edits.
+    let loaded = open(&path, &Choices::default()).unwrap();
+    let original = loaded.original.unwrap();
+    let mut repeated = loaded.session;
+    let owners = [0, 2].map(|i| repeated.tracks[i].origin.unwrap());
+    assert_ne!(owners[0], owners[1]);
+    repeated.tracks[2].name = repeated.tracks[0].name.clone();
+    repeated.tracks[2].clips[0].start += 200;
+    let written = original.rewrite(&repeated).unwrap();
+    assert!(written.missing.is_empty(), "{:?}", written.missing);
+    check::indexed(&written.bytes).unwrap();
+    let ids = |raw: &[u8]| {
+        Document::decode(raw)
+            .unwrap()
+            .mixer
+            .unwrap()
+            .unwrap()
+            .strips
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&raw), ids(&written.bytes));
+    let shared = path.with_file_name("Same.ptx");
+    fs::write(&shared, &written.bytes).unwrap();
+    let reopened = open(&shared, &Choices::default()).unwrap();
+    let mut again = reopened.session;
+    for (i, origin) in [0, 2].into_iter().zip(owners) {
+        let row = &again.tracks[i];
+        assert_eq!(row.origin, Some(origin));
+        assert_eq!(row.name, "Voice");
+        assert_eq!(row.clips, repeated.tracks[i].clips);
+        assert_eq!(row.routing, repeated.tracks[i].routing);
+        assert_eq!(row.props.comments, repeated.tracks[i].props.comments);
+        assert_eq!(row.mute, repeated.tracks[i].mute);
+    }
+    let restored = reopened.original.unwrap();
+    assert!(restored.rewrite(&again).unwrap().bytes == written.bytes);
+    again.tracks[0].mute = true;
+    again.tracks[2].name = "Other".into();
+    let edited = restored.rewrite(&again).unwrap();
+    assert!(edited.missing.is_empty(), "{:?}", edited.missing);
+    assert_eq!(ids(&raw), ids(&edited.bytes));
+    assert_eq!(edited.reopened.tracks[0].name, "Voice");
+    assert!(edited.reopened.tracks[0].mute);
+    assert_eq!(edited.reopened.tracks[2].name, "Other");
+    assert_eq!(edited.reopened.tracks[2].clips, repeated.tracks[2].clips);
+    assert_eq!(fs::read(&path).unwrap(), raw);
     // A duplicate does not get to take a later track's explicit name or output.
     let mut duplicate = now.clone();
     for (track, name) in duplicate.tracks.iter_mut().zip(["Lead", "Lead", "Lead 2"]) {
