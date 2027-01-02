@@ -203,6 +203,24 @@ fn an_armed_track_hears_its_input_while_stopped() -> Result<()> {
     thread::sleep(REST);
     room.step(2);
     assert_eq!(room.open(), [false; 2]);
+
+    // With no playback mixer, live input alone drives the activity meter.
+    let mut room = Room::new()?;
+    room.studio.command(edits::Command::Saturation(
+        brotools_engine::saturation::Master {
+            enabled: true,
+            drive: -100,
+            ..Default::default()
+        },
+    ))?;
+    room.press(2, arm::Press::Record);
+    let colored = room.step(10);
+    let change = ((0.3 - colored[0]).abs() + (0.4 - colored[1]).abs()) * 0.5;
+    assert!(change > 0.);
+    assert!((room.studio.meters.strips[2].saturation - change).abs() < 1e-5);
+    room.press(2, arm::Press::Record);
+    room.step(12);
+    assert_eq!(room.studio.meters.strips[2].saturation, 0.);
     Ok(())
 }
 #[test]

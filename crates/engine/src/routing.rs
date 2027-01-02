@@ -1806,7 +1806,8 @@ impl Graph {
                         change = s.run(audio, *metered);
                     }
                     if *metered && saturation.is_some() {
-                        mixer.show_saturation(i, change);
+                        let open = shown.as_ref().is_none_or(|s| s.strips[i]);
+                        mixer.show_saturation(i, if open { change } else { 0. });
                     }
                 }
             } else {

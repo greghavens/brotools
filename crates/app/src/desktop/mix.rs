@@ -40,6 +40,7 @@ pub(super) struct Show {
     pub more_sends: bool,
     pub io: bool,
     pub delays: bool,
+    pub saturation: bool,
     pub faders: bool,
     pub narrow: bool,
 }
@@ -52,6 +53,7 @@ impl Default for Show {
             more_sends: false,
             io: true,
             delays: false,
+            saturation: false,
             faders: true,
             narrow: false,
         }
@@ -112,6 +114,7 @@ fn understood(text: &str) -> Option<f32> {
 /// What the meters show. Bars fall slowly, and the light stays on.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Meter {
+    pub saturation: f32,
     /// Ahead of the fader, then behind it.
     pub level: [[f32; 2]; 2],
     pub clipped: bool,
@@ -203,8 +206,10 @@ impl Meters {
     ) {
         self.strips.resize(count, Meter::default());
         for (i, meter) in self.strips.iter_mut().enumerate() {
+            meter.saturation = mixer.map_or(0., |m| m.take_saturation(i));
             let mut fresh = mixer.map(|m| m.take_peaks(i)).unwrap_or_default();
             if other.contains(&i) {
+                meter.saturation = 0.;
                 fresh = Default::default();
             }
             let bars = meter.level.iter_mut().flatten();
@@ -424,6 +429,11 @@ impl Studio {
             (used + 1).min(most).div_ceil(BANK).max(1)
         };
         let show = &self.mixer_show;
+        let mut saturation = if show.saturation {
+            saturation_master(ui, doc, &self.meters).map(edits::Command::Saturation)
+        } else {
+            None
+        };
         let wide = show.wide();
         let inserts = banks(|t| t.inserts.len(), MAX_INSERTS);
         let inserts = Show::banks(show.inserts, show.more_inserts, inserts);
@@ -432,6 +442,7 @@ impl Studio {
         let paths = paths::Names::of(doc);
         let slots = sends.start * BANK..sends.end * BANK;
         let high = COLOR
+            + if show.saturation { SATURATION } else { 0. }
             + (inserts.len() + sends.len()) as f32 * RACK
             + sends::views::extra(&self.sends, slots)
             + if show.io { PATHS } else { 0. }
@@ -500,7 +511,25 @@ impl Studio {
                         },
                     };
                     let (ask, clear) = ui
-                        .push_id(("strip", i), |ui| strip(ui, place, track, &look))
+                        .push_id(("strip", i), |ui| {
+                            let mut channel = place;
+                            if show.saturation {
+                                if track.kind() == Kind::Audio
+                                    && !doc.is_aside(i)
+                                    && let Some(next) = saturation_strip(
+                                        ui,
+                                        place,
+                                        track,
+                                        doc.grouping.saturation,
+                                        look.meter.saturation,
+                                    )
+                                {
+                                    saturation = Some(edits::Command::StripSaturation(i, next));
+                                }
+                                channel.min.y += SATURATION;
+                            }
+                            strip(ui, channel, track, &look)
+                        })
                         .inner;
                     if let Some(ask) = ask {
                         asked = Some((i, ask));
@@ -533,6 +562,9 @@ impl Studio {
             self.meters.darken();
         } else if let Some(meter) = dark.and_then(|(i, _)| self.meters.strips.get_mut(i)) {
             (meter.clipped, meter.peak) = (false, 0.);
+        }
+        if let Some(command) = saturation {
+            self.action(command.into());
         }
         if let Some((i, ask)) = asked {
             self.answer_mouse(ui.ctx(), i, ask);
@@ -1047,6 +1079,137 @@ pub(super) fn decibel_field(gain: &mut f32) -> egui::DragValue<'_> {
         Some(f64::from(decibels(gain).max(-144.)))
     })
 }
+const SATURATION: f32 = 50.;
+fn saturation_master(
+    ui: &mut egui::Ui,
+    doc: &Session,
+    meters: &Meters,
+) -> Option<brotools_engine::saturation::Master> {
+    let current = doc.grouping.saturation;
+    // Keep a slider drag local until release, then issue one undoable edit.
+    let id = ui.id().with((
+        "saturation drag",
+        doc.tracks.first().and_then(|t| t.props.mark.id()),
+    ));
+    // Only carry the slider being dragged. Bypass and enable always come
+    // from the latest document, even if changed with the keyboard.
+    let draft = ui.ctx().data_mut(|d| d.remove_temp::<(bool, i8)>(id));
+    let mut master = current;
+    if let Some((drive, value)) = draft {
+        if drive {
+            master.drive = value;
+        } else {
+            master.tone = value;
+        }
+    }
+    let mut dragging = None;
+    let chosen = doc.chosen();
+    let mut sum = 0.;
+    let mut tracks = 0usize;
+    for (i, t) in doc.tracks.iter().enumerate() {
+        if t.kind() == Kind::Audio && doc.is_active(i) && t.frozen.is_none() && chosen[i] {
+            tracks += 1;
+            sum += meters.strips.get(i).map_or(0., |m| m.saturation);
+        }
+    }
+    let mean = sum / tracks.max(1) as f32;
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut master.enabled, "Mixer Saturation");
+        let bypass = egui::Button::new("Bypass").selected(master.bypass);
+        if ui.add(bypass).clicked() {
+            master.bypass ^= true;
+        }
+        let help = "Left adds odd harmonics. Right also adds even harmonics. Center is dry.";
+        let drive = ui
+            .add(egui::Slider::new(&mut master.drive, -100..=100).text("Drive"))
+            .on_hover_text(help);
+        let tone = ui
+            .add(egui::Slider::new(&mut master.tone, -100..=100).text("Tone"))
+            .on_hover_text("Dark to bright");
+        if drive.dragged() {
+            dragging = Some((true, master.drive));
+            master.drive = current.drive;
+        } else if tone.dragged() {
+            dragging = Some((false, master.tone));
+            master.tone = current.tone;
+        }
+        let label = format!("Mean {:.2}%", 100. * mean);
+        ui.add(
+            egui::ProgressBar::new(mean.sqrt())
+                .desired_width(105.)
+                .text(label),
+        )
+        .on_hover_text("Mean sample change across active audio tracks, in % of full scale");
+    });
+    if let Some(drag) = dragging {
+        ui.ctx().data_mut(|d| d.insert_temp(id, drag));
+    }
+    (master != current).then_some(master)
+}
+fn saturation_strip(
+    ui: &mut egui::Ui,
+    area: Rect,
+    track: &Track,
+    master: brotools_engine::saturation::Master,
+    amount: f32,
+) -> Option<brotools_engine::saturation::Channel> {
+    let mut channel = track.props.saturation;
+    let unlocked = track.frozen.is_none();
+    let at = |y, h| Rect::from_min_size(area.min + vec2(4., y), vec2(area.width() - 8., h));
+    let mut button = |y, name: &str, help: &str, lit: bool, color| {
+        let rect = at(y, 16.);
+        let clicked = key(
+            ui,
+            rect,
+            skin::Key::new(name, help).enabled(unlocked).lit(lit, color),
+        )
+        .clicked();
+        text(
+            ui,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            10.,
+            if unlocked { C::WHITE } else { LABEL },
+            name,
+        );
+        clicked
+    };
+    let orange = if channel.bypass {
+        ORANGE
+    } else {
+        C::from_rgb(108, 65, 23)
+    };
+    if button(
+        2.,
+        "BYP",
+        "Bypass this audio track independently",
+        channel.bypass || master.bypass,
+        orange,
+    ) {
+        channel.bypass ^= true;
+    }
+    if button(
+        21.,
+        "PRE",
+        "Process before inserts when lit, after them when off",
+        channel.pre,
+        PICKED,
+    ) {
+        channel.pre ^= true;
+    }
+    let mut meter = at(40., 6.);
+    well(ui, meter);
+    ui.interact(
+        meter,
+        ui.id().with("track saturation"),
+        egui::Sense::hover(),
+    )
+    .on_hover_text(format!("Mean change {:.2}% of full scale", 100. * amount));
+    meter.max.x = meter.left() + meter.width() * amount.sqrt().min(1.);
+    ui.painter().rect_filled(meter, 1., NUMBER);
+    (channel != track.props.saturation).then_some(channel)
+}
+
 /// What a strip shows besides its track.
 struct Strip<'a> {
     doc: &'a Session,
@@ -1947,6 +2110,7 @@ pub(super) mod tests {
     #[test]
     fn showing_the_mixer_changes_nothing() -> Result<()> {
         let mut window = Window::new()?;
+        window.studio.mixer_show.saturation = true;
         for gain in [4., 9.5, 0.77777] {
             window.studio.doc.as_mut().unwrap().tracks[0].gain = gain;
             window.studio.saved = window.studio.doc.clone();
@@ -1977,6 +2141,35 @@ pub(super) mod tests {
         let tracks = &studio.doc.as_ref().unwrap().tracks;
         assert_eq!(tracks[0].routing.sends[0].bus, "Aux 1");
         assert!(tracks[1].routing.auxiliary);
+        let master = brotools_engine::saturation::Master {
+            enabled: true,
+            drive: -50,
+            ..Default::default()
+        };
+        let strip = brotools_engine::saturation::Channel {
+            pre: true,
+            bypass: true,
+        };
+        assert!(
+            studio
+                .command(edits::Command::StripSaturation(1, strip))
+                .is_err()
+        );
+        studio.command(edits::Command::Saturation(master))?;
+        studio.command(edits::Command::StripSaturation(0, strip))?;
+        assert_eq!(
+            studio.doc.as_ref().unwrap().tracks[0].props.saturation,
+            strip
+        );
+        studio.run(Action::Undo(false))?;
+        let doc = studio.doc.as_ref().unwrap();
+        assert_eq!(doc.grouping.saturation, master);
+        assert_eq!(doc.tracks[0].props.saturation, Default::default());
+        studio.run(Action::Undo(false))?;
+        assert_eq!(
+            studio.doc.as_ref().unwrap().grouping.saturation,
+            Default::default()
+        );
         let send = BusSend {
             bus: "Aux 1".into(),
             gain: 0.5,
