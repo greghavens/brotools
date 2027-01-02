@@ -54,6 +54,7 @@ pub fn cues(
     let events = events.unwrap_or_default();
     let place = |frame: u64| i128::from(frame) + i128::from(later);
     let real = || notes.iter().enumerate().filter(|(_, n)| n.stop > n.start);
+    let releases = super::Touch::new(&doc.tracks[track].inserts);
     let mut modes = BTreeMap::<(u8, u64), Vec<usize>>::new();
     for (i, e) in events.iter().enumerate().filter(|_| whole) {
         if e.status >> 4 == 11 && matches!(e.data[0], 120 | 123..=127) {
@@ -94,6 +95,15 @@ pub fn cues(
         let release = note.off.and_then(|n| events.get(n));
         let release = release.filter(|e| e.status >> 4 == 8);
         let release = release.map_or(RELEASE, |e| e.data[1]);
+        let source = events
+            .get(note.on)
+            .filter(|e| e.status >> 4 == 9)
+            .and_then(|e| e.data.first())
+            .copied()
+            .unwrap_or(note.key);
+        let release = releases
+            .release(source, release, note.on)
+            .unwrap_or(release);
         // Behind the end of an older note of the key at the same frame, or that would end it.
         let older = ends.get(&(note.channel, note.key, note.start));
         let older = older.into_iter().flatten().filter(|o| o.0 < note.on);
