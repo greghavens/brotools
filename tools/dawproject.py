@@ -62,6 +62,40 @@ def pack(dest, paths):
     write_project(dest, [(path.stem, [(path, None)]) for path in paths])
 
 
+def note_clip(name, midi):
+    require(isinstance(midi, dict) and type(midi.get("format")) is int
+            and type(midi.get("ppq")) is int, "invalid MIDI sheet")
+    events = midi["events"]
+    require(isinstance(events, list) and len(events) >= 4, "expected a nonempty MIDI sheet")
+    for event in events:
+        require(isinstance(event, dict) and type(event.get("tick")) is int
+                and 0 <= event["tick"] <= 1 << 40 and type(event.get("status")) is int
+                and type(event.get("meta", 0)) is int and isinstance(event.get("data"), list)
+                and all(type(x) is int and 0 <= x <= 255 for x in event["data"]),
+                "invalid MIDI event")
+    clip = ET.Element("Clip", time="0", duration=str(events[-1]["tick"] / 1920),
+                      playStart="0", contentTimeUnit="seconds")
+    notes = ET.SubElement(clip, "Notes", timeUnit="seconds")
+    held = {}
+    for event in events[1:-1]:
+        tick, status = event["tick"], event["status"]
+        require(len(event["data"]) == 2, "expected a key and velocity")
+        key, velocity = event["data"]
+        voice = status % 16, key
+        if 144 <= status < 160 and voice not in held:
+            note = ET.SubElement(notes, "Note", time=str(tick / 1920), channel=str(voice[0]),
+                                 key=str(key), vel=str(velocity / 127))
+            held[voice] = tick, note
+        else:
+            require(128 <= status < 144 and voice in held, "unsupported MIDI event or overlap")
+            start, note = held.pop(voice)
+            note.set("duration", str((tick - start) / 1920))
+            note.set("rel", str(velocity / 127))
+    require(not held and note_track(name, [clip])["midi"] == midi,
+            "cannot preserve this sheet, event order or metadata")
+    return clip
+
+
 def export(src, dest):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
@@ -81,10 +115,15 @@ def export(src, dest):
             "expected audio tracks")
     tracks = []
     for track in doc["tracks"]:
-        require(isinstance(track, dict) and track.keys() == {"name", "gain", "balance", "mute", "clips"}
+        require(isinstance(track, dict) and track.keys() - {"midi"} == {"name", "gain", "balance", "mute", "clips"}
                 and all(type(track[k]) in (int, float) for k in ("gain", "balance"))
                 and track["gain"] == 1 and track["balance"] == 0 and track["mute"] is False,
                 "only plain unity-gain tracks are supported")
+        if "midi" in track:
+            require(track["clips"] == [] and isinstance(track["name"], str),
+                    "expected a named instrument without audio")
+            tracks.append((track["name"], note_clip(track["name"], track["midi"])))
+            continue
         events = []
         require(isinstance(track["clips"], list) and track["clips"], "expected nonempty tracks")
         for clip in track["clips"]:
@@ -100,6 +139,8 @@ def export(src, dest):
             events.append((path, clip))
         events.sort(key=lambda e: e[1]["start"])
         tracks.append((track["name"], events))
+    require(rate == 48000 or any(isinstance(events, list) for _, events in tracks),
+            "note-only exchange requires 48 kHz")
     write_project(dest, tracks, rate)
 
 
@@ -122,8 +163,12 @@ def write_project(dest, timeline, expected=None):
             for i, (name, events) in enumerate(timeline, 1):
                 unique(name, names)
                 ref = f"t{i}"
-                ET.SubElement(tracks, "Track", id=ref, name=name, contentType="audio")
+                kind = "notes" if isinstance(events, ET.Element) else "audio"
+                ET.SubElement(tracks, "Track", id=ref, name=name, contentType=kind)
                 clips = ET.SubElement(ET.SubElement(lanes, "Lanes", track=ref), "Clips")
+                if kind == "notes":
+                    clips.append(events)
+                    continue
                 previous = 0
                 for path, event in events:
                     if path not in stored:
