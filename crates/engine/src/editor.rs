@@ -1216,39 +1216,15 @@ pub fn replace_keeping(
     suffix: &str,
     most: usize,
 ) -> Result<PathBuf> {
-    if path.symlink_metadata()?.is_symlink() {
-        return Err("use Save As for symbolic links".into());
-    }
-    // If this fails, the file is another one than was noted all the same.
-    let _ = backups::strike(path);
-    // Trading places with the file turns this one into the backup.
-    let mut temp = tempfile::Builder::new()
-        .prefix(".brotools-saving-")
-        .suffix(suffix)
-        .tempfile_in(std::path::absolute(parent(path))?)?;
+    let mut temp = staged_file(path, suffix)?;
     temp.write_all(next)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
-        temp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))?;
-    }
-    temp.as_file().sync_all()?;
-    let temp = temp.into_temp_path();
-    let _turn = turn(path)?;
-    if std::fs::read(path)? != known {
-        return Err("the file changed on disk, use Save As".into());
-    }
-    let backup = match trade(&temp, path) {
-        Ok(()) => {
-            let old = settle(temp, path, known, next)?;
-            // It is a backup in any case, if only by this name.
-            set_aside(&old, suffix).unwrap_or(old)
-        }
-        // Not every system and disk can do that.
-        Err(_) => step_aside(temp, path, known, suffix)?,
-    };
+    let backup = install(
+        temp,
+        path,
+        suffix,
+        &|p| Ok(std::fs::read(p)? == known),
+        &|p| Ok(std::fs::read(p)? == next),
+    )?;
     if most > 0 {
         // The file is saved. What goes wrong here leaves a backup too many.
         let _ = backups::keep(path, &backup, known, most);
@@ -1259,6 +1235,120 @@ pub fn replace_keeping(
     }
     Ok(backup)
 }
+/// Replace a print in bounded memory, optionally patching only a sample range.
+/// The two SHA-256 digests are those recorded when the files were written.
+/// Return the original backup and the identity of the resulting recording.
+pub fn replace_wav(
+    path: &Path,
+    known: &str,
+    print: &Path,
+    expected: &str,
+    patch: Option<(u64, std::ops::Range<u64>)>,
+) -> Result<(PathBuf, String)> {
+    use std::io::{Seek, SeekFrom};
+    let mut temp = staged_file(path, ".wav")?;
+    let changed = "audio changed on disk during processing";
+    let hash = if let Some((at, span)) = patch {
+        if span.is_empty()
+            || assets::transfer(path, temp.as_file_mut())? != known
+            || at
+                .checked_add(span.end - span.start)
+                .is_none_or(|end| end > temp.as_file().metadata().map_or(0, |m| m.len()))
+        {
+            return Err(changed.into());
+        }
+        temp.as_file_mut().seek(SeekFrom::Start(at))?;
+        let mut cursor = 0_u64;
+        // Check the hash of exactly the input we consumed, including all
+        // metadata outside the selected samples.
+        let copy = std::io::Write::by_ref(temp.as_file_mut());
+        let mut input = std::fs::File::open(print)?;
+        let mut buf = vec![0_u8; 128 * 1024];
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        loop {
+            let count = std::io::Read::read(&mut input, &mut buf)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buf[..count]);
+            let end = cursor + count as u64;
+            let lo = cursor.max(span.start);
+            let hi = end.min(span.end);
+            if lo < hi {
+                copy.write_all(&buf[(lo - cursor) as usize..(hi - cursor) as usize])?;
+            }
+            cursor = end;
+        }
+        drop(input);
+        if cursor < span.end || format!("{:x}", hash.finalize()) != expected {
+            return Err(changed.into());
+        }
+        assets::file_sha256(temp.path())?
+    } else {
+        let hash = assets::transfer(print, temp.as_file_mut())?;
+        if hash != expected {
+            return Err(changed.into());
+        }
+        hash
+    };
+    let backup = install(
+        temp,
+        path,
+        ".wav",
+        &|p| Ok(assets::file_sha256(p)? == known),
+        &|p| Ok(assets::file_sha256(p)? == hash),
+    )?;
+    Ok((backup, hash))
+}
+
+fn staged_file(path: &Path, suffix: &str) -> Result<tempfile::NamedTempFile> {
+    if path.symlink_metadata()?.is_symlink() {
+        return Err("use Save As for symbolic links".into());
+    }
+    // If this fails, the file is another one than was noted all the same.
+    let _ = backups::strike(path);
+    // Trading places with the file turns this one into the backup.
+    let mut temp = tempfile::Builder::new()
+        .prefix(".brotools-saving-")
+        .suffix(suffix)
+        .tempfile_in(std::path::absolute(parent(path))?)?;
+    Ok(temp)
+}
+
+type Matches<'a> = &'a dyn Fn(&Path) -> Result<bool>;
+
+fn install(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+    suffix: &str,
+    known: Matches<'_>,
+    next: Matches<'_>,
+) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    temp.as_file().sync_all()?;
+    let temp = temp.into_temp_path();
+    let _turn = turn(path)?;
+    if !known(path)? {
+        return Err("the file changed on disk, use Save As".into());
+    }
+    Ok(match trade(&temp, path) {
+        Ok(()) => {
+            let old = settle(temp, path, known, next)?;
+            // It is a backup in any case, if only by this name.
+            set_aside(&old, suffix).unwrap_or(old)
+        }
+        // Not every system and disk can do that.
+        Err(_) => step_aside(temp, path, known, suffix)?,
+    })
+}
+
 /// Gives a file the name of a backup beside it.
 fn set_aside(file: &Path, suffix: &str) -> Result<PathBuf> {
     let mut backup = tempfile::Builder::new();
@@ -1285,13 +1375,13 @@ const MEANWHILE: &str = "another program saved the file at the same time";
 fn settle(
     displaced: tempfile::TempPath,
     path: &Path,
-    known: &[u8],
-    next: &[u8],
+    known: Matches<'_>,
+    next: Matches<'_>,
 ) -> Result<PathBuf> {
     // From here on it is the only copy, so nothing may clean it up.
     let displaced = displaced.keep()?;
-    let refused = match std::fs::read(&displaced) {
-        Ok(was) if was == known => return Ok(displaced),
+    let refused = match known(&displaced) {
+        Ok(true) => return Ok(displaced),
         Ok(_) => MEANWHILE.into(),
         Err(e) => format!("the previous version cannot be read ({e})"),
     };
@@ -1300,7 +1390,7 @@ fn settle(
         return Err(format!("{refused} and is now in {place} ({e})").into());
     }
     // Only our own version may go.
-    if !std::fs::read(&displaced).is_ok_and(|now| now == next) {
+    if !next(&displaced).unwrap_or(false) {
         return Err(format!("{refused}, another version is in {place}").into());
     }
     std::fs::remove_file(&displaced)?;
@@ -1311,12 +1401,12 @@ fn settle(
 fn step_aside(
     next: tempfile::TempPath,
     path: &Path,
-    known: &[u8],
+    known: Matches<'_>,
     suffix: &str,
 ) -> Result<PathBuf> {
     let backup = set_aside(path, suffix)?;
-    let refused = match std::fs::read(&backup) {
-        Ok(was) if was == known => match next.persist_noclobber(path) {
+    let refused = match known(&backup) {
+        Ok(true) => match next.persist_noclobber(path) {
             Ok(()) => return Ok(backup),
             Err(e) => e.error.to_string(),
         },
@@ -1619,7 +1709,10 @@ mod replacing {
         if trade(&temp, &path).is_err() {
             return;
         }
-        let error = settle(temp, &path, b"known", b"next").unwrap_err();
+        let error = settle(temp, &path, &|p| Ok(std::fs::read(p)? == b"known"), &|p| {
+            Ok(std::fs::read(p)? == b"next")
+        })
+        .unwrap_err();
         assert!(error.to_string().contains("cannot be read"), "{error}");
         assert!(path.is_dir());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -1639,9 +1732,11 @@ mod replacing {
                     if trade(&temp, &path).is_err() {
                         continue;
                     }
-                    settle(temp, &path, b"known", b"next")
+                    settle(temp, &path, &|p| Ok(std::fs::read(p)? == b"known"), &|p| {
+                        Ok(std::fs::read(p)? == b"next")
+                    })
                 } else {
-                    step_aside(temp, &path, b"known", ".ptx")
+                    step_aside(temp, &path, &|p| Ok(std::fs::read(p)? == b"known"), ".ptx")
                 };
                 assert_eq!(done.is_ok(), kept);
                 let now = std::fs::read(&path).unwrap();
