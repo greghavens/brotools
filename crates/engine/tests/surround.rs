@@ -744,6 +744,69 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
         assert!((out[1] - (input[2] + input[11] * 10f32.powf(-0.3))).abs() < 1e-5);
         assert!(out[2..].iter().all(|x| *x == 0.));
     }
+    // A single bounce can include a bus, its pre-insert paths and the
+    // matching output paths after processing. Pick device order explicitly.
+    let paths = doc.bounce_sources();
+    assert!(paths.contains(&(MixSource::BusSpeaker(3, "LFE"), "Bed · 7.1.4 · LFE".into())));
+    assert!(paths.contains(&(
+        MixSource::OutputSpeaker(0, "Rtr"),
+        "Room · 7.1.4 · Rtr".into()
+    )));
+    let mut options = Mixdown {
+        rate: None,
+        sources: vec![
+            MixSource::BusSpeaker(3, "Rtr"),
+            MixSource::Bus(3),
+            MixSource::BusSpeaker(3, "LFE"),
+            MixSource::OutputSpeaker(0, "LFE"),
+            MixSource::OutputSpeaker(0, "L"),
+            MixSource::BusSpeaker(3, "Lsr"),
+        ],
+        range: Some(0..4800),
+        name: "Channels".into(),
+        folder: dir.path().join("sides"),
+        format: Format::Interleaved,
+        depth: Depth::Float,
+        stems: false,
+        flac: false,
+    };
+    let print = |o: &Mixdown| {
+        doc.bounce_mix(
+            &project,
+            &mut MediaPool::default(),
+            o,
+            &Reserved::default(),
+            &Watch::default(),
+        )
+    };
+    let taps = print(&options)?;
+    assert_eq!(taps.len(), 6);
+    assert_eq!(hound::WavReader::open(&*taps[0])?.spec().channels, 12);
+    for (path, (all, n)) in taps[1..].iter().zip([
+        (&original, 11),
+        (&original, 3),
+        (&mixed, 3),
+        (&mixed, 0),
+        (&original, 4),
+    ]) {
+        let mut reader = hound::WavReader::open(&**path)?;
+        assert_eq!((reader.spec().channels, reader.duration()), (1, 4800));
+        for (x, y) in reader.samples::<f32>().zip(all.iter().skip(n).step_by(12)) {
+            assert!((x? - y).abs() < 1e-6, "speaker {n}");
+        }
+    }
+    options.sources = vec![MixSource::OutputSpeaker(0, "C")];
+    options.format = Format::MultipleMono;
+    options.name = "JustCenter".into();
+    assert_eq!(print(&options)?.len(), 1);
+    options.sources = vec![MixSource::BusSpeaker(3, "Unknown")];
+    options.name = "NoPrint".into();
+    assert!(print(&options).is_err());
+    options.sources = vec![MixSource::BusSpeaker(3, "LFE")];
+    options.stems = true;
+    assert!(print(&options).is_err());
+    assert!(!options.folder.join("NoPrint.wav").exists());
+
     // A real stereo aux fed by the wide strip should receive exactly the
     // same L/R samples at the same frames, with no second mix of the bed.
     let mut routed = doc.clone();
