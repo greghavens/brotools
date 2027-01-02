@@ -455,11 +455,26 @@ pub(super) trait Process: Send {
     fn link(&mut self, _others: usize) -> bool {
         false
     }
+    /// Some effects choose between an external key and linked channels during playback.
+    fn link_with_key(&self) -> bool {
+        false
+    }
     /// Which pair of the channels of a wide bus it gets. Call ahead of playback.
     fn seat(&mut self, _pair: usize) {}
     /// The same as `run` with those.
     fn run_linked(&mut self, audio: &mut [Frame], _: Rest<'_>) -> f32 {
         self.run(audio, None)
+    }
+    /// Pairs run in order. The first can fill the tile once for all of them.
+    fn run_bus(
+        &mut self,
+        audio: &mut [Frame],
+        _key: Option<&[Frame]>,
+        _own: Option<&[Frame]>,
+        beside: Rest<'_>,
+        _tile: &mut [Frame],
+    ) -> f32 {
+        self.run_linked(audio, beside)
     }
     fn reset(&mut self);
     fn latency(&self) -> usize {
@@ -1213,7 +1228,12 @@ impl Rack {
         for slot in &mut self.slots {
             slot.process.seat(own);
             // A key is the same for all of them.
-            slot.linked = slot.key.is_none() && slot.process.link(others);
+            slot.linked =
+                (slot.key.is_none() || slot.process.link_with_key()) && slot.process.link(others);
+            if slot.linked && slot.process.link_with_key() {
+                // Configure the filters allocated by link, even if no knob moves.
+                slot.process.set(&slot.current);
+            }
         }
     }
     /// The racks of all pairs of a wide bus, which have the same plug-ins, one plug-in
@@ -1235,6 +1255,7 @@ impl Rack {
                     own.for_each(|(to, x)| *to = x.map(bounded));
                 }
             }
+            let mut tile = [[0.; 2]; TILE];
             for (own_place, &i) in group.iter().enumerate() {
                 let rest = linked.then_some(Rest {
                     all: &spare[..group.len()],
@@ -1242,7 +1263,13 @@ impl Rack {
                     from: 0,
                 });
                 if let Some(slot) = racks[i].slots.get_mut(n) {
-                    slot.run(&mut buffers[i][..count], keys, own, from, rest);
+                    slot.run(
+                        &mut buffers[i][..count],
+                        keys,
+                        own,
+                        from,
+                        rest.map(|r| (r, &mut tile)),
+                    );
                 }
             }
         }
@@ -1586,7 +1613,7 @@ impl Slot {
         keys: &[[Frame; TILE]],
         own: &[[Frame; TILE]],
         (frame, places): (u64, Option<&[u64]>),
-        beside: Option<Rest<'_>>,
+        mut beside: Option<(Rest<'_>, &mut [Frame; TILE])>,
     ) {
         let mut from = 0;
         if let Some(times) = &mut self.times {
@@ -1689,7 +1716,10 @@ impl Slot {
             let (part, rest) = audio.split_at_mut(count);
             let place = self.key;
             let [key, own] = [keys, own].map(|all| Some(&all.get(place?)?[from..from + count]));
-            self.part(part, key, own, beside.map(|all| Rest { from, ..all }));
+            let linked = beside
+                .as_mut()
+                .map(|(all, tile)| (Rest { from, ..*all }, &mut tile[from..from + count]));
+            self.part(part, key, own, linked);
             if let Some(times) = &self.times {
                 self.last = times.now[from + count - 1];
             }
@@ -1709,7 +1739,7 @@ impl Slot {
         audio: &mut [Frame],
         key: Option<&[Frame]>,
         own: Option<&[Frame]>,
-        beside: Option<Rest<'_>>,
+        beside: Option<(Rest<'_>, &mut [Frame])>,
     ) {
         for x in audio.iter_mut().flatten() {
             *x = bounded(*x);
@@ -1722,7 +1752,7 @@ impl Slot {
             meter.capture(audio);
         }
         let reduction = match beside {
-            Some(beside) => self.process.run_linked(audio, beside),
+            Some((beside, tile)) => self.process.run_bus(audio, key, own, beside, tile),
             None => self.process.run_apart(audio, key, own),
         };
         // Processors work in double precision, so only the result can leave
