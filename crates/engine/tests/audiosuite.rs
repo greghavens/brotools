@@ -257,6 +257,28 @@ fn calibrated_gain_and_normalization_preserve_linked_balance_and_silence() -> Re
     assert_eq!(read(&files[0]).1, [0.; 8]);
     Ok(())
 }
+#[test]
+fn normalization_measures_both_clips_and_the_gap_as_one_channel() -> Result<()> {
+    use brotools_engine::audiosuite::Command;
+    let mut rig = Rig::new(vec![vec![
+        clip("mono.wav", 0, 0, 2),
+        clip("mono.wav", 6, 2, 2),
+    ]]);
+    wav(&rig.dir.path().join("mono.wav"), 1, 4, |n, _| {
+        if n < 2 { 0.125 } else { 0.5 }
+    });
+    let (_, files) = rig.render(
+        &Command::Normalize {
+            tenths: 0,
+            rms: false,
+            linked: false,
+        }
+        .job(),
+        0..8,
+    )?;
+    assert_eq!(read(&files[0]).1, [0.25, 0.25, 0., 0., 0., 0., 1., 1.]);
+    Ok(())
+}
 fn first(range: Range<u64>) -> Target {
     Target {
         tracks: BTreeSet::from([0]),
