@@ -105,6 +105,7 @@ impl Track {
         // Nothing is rendered anew for what is safe.
         let sources = |t: &Self| t.unguarded().inserts.get(..inserts).map(<[_]>::to_vec);
         self.clips == other.clips
+            && self.props.saturation == other.props.saturation
             && self.routing.wide == other.routing.wide
             && notes(self) == notes(other)
             && (self.inserts.get(..inserts) == other.inserts.get(..inserts)
@@ -247,6 +248,7 @@ impl Session {
             let inserts = track.reach(up_to)?;
             jobs.push(Job {
                 // Its input is only known by listening.
+                freezing: true,
                 detect: track.routing.auxiliary,
                 ..Job::new(i, inserts)
             });
