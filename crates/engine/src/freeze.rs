@@ -43,11 +43,11 @@ fn is_even(shift: &i64) -> bool {
 }
 impl Track {
     /// No effect memory or control changes can cross an input delay.
-    /// Native Trim and Balance at fixed settings multiply each channel
+    /// Native Trim, Balance and Speaker Trim at fixed settings scale each channel
     /// independently, without filters, latency, or a time-varying envelope.
     pub(super) fn only_static_gains(&self) -> bool {
         self.inserts.iter().all(|s| {
-            matches!(s.plugin.as_str(), "trim" | "balance")
+            matches!(s.plugin.as_str(), "trim" | "balance" | "speakertrim")
                 && s.foreign.is_none()
                 && s.outside.is_none()
                 && s.hardware.is_none()
