@@ -21,7 +21,7 @@ struct Monitor {
 fn watch(removed: Removed) {
     // A removed endpoint can no longer answer property queries. Save the
     // same unsigned unique ID used by midir while the endpoint still exists.
-    let snapshot = Arc::new(Mutex::new(HashMap::new()));
+    let snapshot = Arc::new(Mutex::new(HashMap::<coremidi::Destination, u32>::new()));
     let ids = snapshot.clone();
     let callback = NotifyCallback::by_ownership(move |event| match event {
         Notification::ObjectRemoved(info) => {
