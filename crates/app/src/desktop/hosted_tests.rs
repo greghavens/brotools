@@ -1271,7 +1271,12 @@ fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool
         eprintln!(
             "Verified {heard} stereo frames, {warmed} primed for {counts:?}, {name} on {target}"
         );
-        // The UI usually sweeps the finished renderer from poll_ears.
+        // Desk polls playback without App::update. Follow the window's
+        // retirement path only once the old renderer has really finished.
+        let (retiring, _) = desk.studio.retiring.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&retiring.ctrl, &old));
+        assert!(retiring.ctrl.done.load(Acquire));
+        desk.studio.retiring = None;
         desk.studio.open_out(RATE)?.sweep();
         for (host, active) in hosts.iter().zip(&successors) {
             assert_eq!(host.statuses().len(), 1);
