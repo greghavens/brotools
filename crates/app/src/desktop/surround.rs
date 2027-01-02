@@ -370,7 +370,7 @@ impl Window {
     ) -> Option<()> {
         let first = *doc.sides(i).first()?;
         let track = doc.tracks.get(first)?;
-        if !track.has_place() || !doc.is_active(first) {
+        if !track.can_anchor() || !doc.is_active(first) {
             return None;
         }
         let send = if let Some(n) = slot {
@@ -784,12 +784,13 @@ impl Window {
     ) -> Option<(Source, Surround)> {
         // One side of a pair stands for both.
         let tracks = (0..doc.tracks.len())
-            .filter(|t| doc.tracks[*t].has_place() && doc.is_active(*t))
+            .filter(|t| doc.tracks[*t].can_anchor() && doc.is_active(*t))
             .filter(|t| doc.sides(*t).first() == Some(t));
         let ways = tracks.flat_map(|t| {
             let (own, id) = (&doc.tracks[t], doc.tracks[t].props.mark.id());
             let off = own.is_automation_off();
-            let stereo = own.pan.is_none_or(|p| p.right.is_some());
+            let bed = own.routing.wide;
+            let stereo = bed.is_none() && own.pan.is_none_or(|p| p.right.is_some());
             let plays = own.routing.output.as_deref() == Some(name);
             let sends = own.routing.sends.iter().enumerate();
             let sends = sends.filter(|(_, s)| s.bus == name);
@@ -801,16 +802,17 @@ impl Window {
                     s.surround.as_deref(),
                     off,
                     stereo,
+                    bed,
                 ))
             });
             let place = own.props.surround.as_deref();
             let track = id.filter(|_| plays);
-            let track = track.map(|id| ((id, None), own.name.clone(), place, off, stereo));
+            let track = track.map(|id| ((id, None), own.name.clone(), place, off, stereo, bed));
             track.into_iter().chain(sends)
         });
         let ways = ways.collect::<Vec<_>>();
         let known = ways.iter().find(|w| Some(w.0) == self.source);
-        let Some((own_id, title, now, off, stereo)) = known.or(ways.first()) else {
+        let Some((own_id, title, now, off, stereo, bed)) = known.or(ways.first()) else {
             self.forget();
             ui.label("No track plays or sends into it.");
             return None;
@@ -828,10 +830,25 @@ impl Window {
         // Without its track, or a place there, what was begun is over.
         let draft = self.draft.take().filter(|d| d.0 == own_id);
         let Some(now) = *now else {
+            if let Some(input) = bed {
+                ui.label(format!("{} · Direct speaker mapping", input.name()));
+                return ui
+                    .button("Place Bus")
+                    .clicked()
+                    .then(|| (own_id, Surround::bed()));
+            }
             ui.label("This plays on the front pair.");
             let place = ui.button("Place It");
             return place.clicked().then(|| (own_id, Surround::default()));
         };
+        if bed.is_some() && !now.bed_anchor {
+            ui.label("Direct speaker mapping");
+            return ui.button("Place Bus").clicked().then(|| {
+                let mut next = now.clone();
+                next.bed_anchor = true;
+                (own_id, next)
+            });
+        }
         let mut own = draft.map_or_else(|| now.clone(), |d| d.1);
         // With its automation off it stands where it was set, and its points rest.
         let mut live = if off { own.held() } else { own.now(cursor) };
@@ -849,6 +866,18 @@ impl Window {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.view, View::Top, "Top");
             ui.selectable_value(&mut self.view, View::Rear, "Rear");
+            if let Some(input) = bed {
+                ui.label(format!("{} anchor", input.name()));
+                if ui
+                    .button("Direct")
+                    .on_hover_text(
+                        "Return to the fixed speaker map and retain the anchor settings.",
+                    )
+                    .clicked()
+                {
+                    own.bed_anchor = false;
+                }
+            }
             if *stereo {
                 ui.separator();
                 ui.selectable_value(&mut self.channel, None, "Anchor");
@@ -872,6 +901,9 @@ impl Window {
                 self.channel = None;
             }
         });
+        if bed.is_some() && !own.bed_anchor {
+            return Some((own_id, own));
+        }
         let axes = match self.channel {
             Some(n) => OFFSETS[n],
             None => [Axis::Front, Axis::Depth, Axis::Height],
@@ -914,7 +946,18 @@ impl Window {
                 pad.left() + spot.x * pad.width(),
                 pad.bottom() - spot.y * pad.height(),
             );
-            if *stereo && live.spread > 0. {
+            if let Some(input) = bed {
+                for speaker in input.speakers() {
+                    if let Some(point) = speaker.position() {
+                        let pos = self.view.point(live.bed_position(at, point));
+                        let pos = pos2(
+                            pad.left() + pos.x * pad.width(),
+                            pad.bottom() - pos.y * pad.height(),
+                        );
+                        text(ui, pos, Align2::CENTER_CENTER, 10., LABEL, speaker.name);
+                    }
+                }
+            } else if *stereo && live.spread > 0. {
                 for (side, label) in [(-1., "L"), (1., "R")] {
                     let p = self.view.point(live.side(at, side));
                     let pos = pos2(
@@ -1006,9 +1049,16 @@ impl Window {
                 control(Axis::Depth, "Front/Rear", &mut at.y, -100.);
                 control(Axis::Height, "Height", &mut at.z, 0.);
                 control(Axis::Center, "Center %", &mut levels[0], 0.);
-                control(Axis::Lfe, "LFE", &mut levels[1], 0.);
+                if bed.is_none() {
+                    control(Axis::Lfe, "LFE", &mut levels[1], 0.);
+                }
                 control(Axis::Width, "Width", &mut width, 0.);
-                if *stereo {
+                if bed.is_some() {
+                    control(Axis::Spread, "Spread", &mut spread, 0.);
+                    control(Axis::DepthScale, "Depth scale", &mut depth_scale, 0.);
+                    control(Axis::HeightScale, "Height scale", &mut height_scale, 0.);
+                }
+                if *stereo || bed.is_some() {
                     control(Axis::Yaw, "Yaw", &mut yaw, -180.);
                     control(Axis::Roll, "Roll", &mut roll, -180.);
                     control(Axis::Pitch, "Pitch", &mut pitch, -180.);
@@ -1048,12 +1098,15 @@ impl Window {
         }
         ui.horizontal(|ui| {
             // Only what plays into an output can be one in its file.
-            if own_id.1.is_none() && matches!(self.chosen, Some(WideStrips::Output(_))) {
+            if bed.is_none() && own_id.1.is_none() && matches!(self.chosen, Some(WideStrips::Output(_))) {
                 let mut object = live.object;
                 let button = ui.checkbox(&mut object, "Object");
                 if button.on_hover_text("Write to the Object/Bus lane with OBJ/BUS enabled in the Automation window").changed() {
                     self.rides.push((Axis::Object, f32::from(u8::from(object))));
                 }
+            }
+            if bed.is_some() {
+                ui.label("LFE stays separate");
             }
             if *stereo {
                 let audition = self.can_spin && spin::can_hold(doc, own_id, self.spin);
