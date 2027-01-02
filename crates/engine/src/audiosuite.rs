@@ -34,11 +34,15 @@ pub enum Pass {
 pub enum Command {
     Reverse,
     RemoveDc,
+    Invert,
+    Duplicate,
 }
 impl Command {
     pub fn title(self) -> &'static str {
         match self {
             Self::Reverse => "Reverse",
+            Self::Invert => "Invert",
+            Self::Duplicate => "Duplicate",
             Self::RemoveDc => "DC Offset Removal",
         }
     }
@@ -52,6 +56,10 @@ impl Command {
     fn apply(self, audio: &mut [Frame]) {
         match self {
             Self::Reverse => audio.reverse(),
+            Self::Invert => audio
+                .iter_mut()
+                .for_each(|frame| *frame = frame.map(|x| -x)),
+            Self::Duplicate => {}
             Self::RemoveDc if !audio.is_empty() => {
                 let mut means = [0f64; 2];
                 for frame in audio.iter() {
