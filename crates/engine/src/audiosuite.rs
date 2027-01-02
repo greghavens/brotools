@@ -11,7 +11,7 @@ use std::{
     ops::Range,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
-pub use time::TimeFit;
+pub use time::{TimeFit, Treatment};
 
 /// Longest handle, in seconds.
 pub const MAX_HANDLE: f64 = 60.;
@@ -97,7 +97,7 @@ impl Command {
             Self::Reverse => "Reverse",
             Self::Invert => "Invert",
             Self::Duplicate => "Duplicate",
-            Self::Time(_) => "Time Compression and Expansion",
+            Self::Time(fit) => fit.title(),
             Self::Gain { .. } => "Gain",
             Self::Normalize { .. } => "Normalize",
             Self::RemoveDc => "DC Offset Removal",
@@ -467,8 +467,15 @@ impl AudioSuite {
         progress: &Progress,
     ) -> Result<(Session, u64)> {
         super::render::whole(None, || {
-            if matches!(self.pass, Pass::Offline(_)) {
-                return Err("Render this offline command to hear it".into());
+            match self.pass {
+                Pass::Offline(Command::Time(fit)) => {
+                    if !folder.is_dir() {
+                        return Err("Choose a time preview folder".into());
+                    }
+                    fit.check(doc, target)?;
+                }
+                Pass::Offline(_) => return Err("Render this offline command to hear it".into()),
+                _ => {}
             }
             self.preview_once(doc, project, pool, target, folder, progress)
         })
@@ -526,7 +533,11 @@ impl AudioSuite {
         };
         let mut insert = self.insert.clone();
         let mut list = Vec::new();
-        if self.reverse {
+        let time = match self.pass {
+            Pass::Offline(Command::Time(fit)) => Some(fit),
+            _ => None,
+        };
+        if self.reverse || time.is_some() {
             // Nothing else that lies in the same place goes in with it.
             let mut one = doc.clone();
             let key = self.insert.key.as_ref();
@@ -555,7 +566,7 @@ impl AudioSuite {
         }
         // The print has it in it already.
         let heard = !self.reverse || insert.outside.is_none();
-        for (n, &(_, side)) in sides.iter().enumerate() {
+        for (n, &(_, side)) in sides.iter().enumerate().filter(|_| time.is_none()) {
             let mut t = part(format!("Part {}", n + 1), side, input(n).collect());
             if self.reverse {
                 t.gain = 0.;
@@ -594,7 +605,7 @@ impl AudioSuite {
             bar_offset: 0,
             version: doc.version,
             locations: vec![],
-            minimum_frames: Some(span.end - span.start),
+            minimum_frames: Some(time.map_or(span.end - span.start, |fit| fit.frames)),
             sample_rate: doc.sample_rate,
             tracks: list,
         };
