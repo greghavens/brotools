@@ -1506,21 +1506,25 @@ fn instrument_tracks_go_along_in_an_export() {
     }
     // A muted window is independent of the audible playlist. Store both
     // runs only when every switch has a safe cut, even the last one.
-    for (label, held, late) in [
-        ("Muted runs", false, false),
-        ("Muted held", true, false),
-        ("Muted late conflict", false, true),
+    for (label, held, late, early) in [
+        ("Muted runs", false, false, false),
+        ("Muted pickup", false, false, true),
+        ("Muted held", true, false, false),
+        ("Muted late conflict", false, true, false),
+        ("Muted no intervening attack", false, true, true),
     ] {
         let mut song = now.clone();
         let events = Arc::make_mut(&mut song.tracks[0].midi.as_mut().unwrap().events);
-        events.insert(7, event(2400, 0xb0, &[1, 32]));
+        let wheel = if early { 1680 } else { 2400 };
+        events.push(event(wheel, 0xb0, &[1, 32]));
         if held {
             events.remove(4);
         }
         if late {
-            events.insert(8, event(2460, 0xb0, &[1, 0]));
-            events.insert(9, event(2640, 0xb0, &[64, 0]));
+            events.push(event(wheel + 60, 0xb0, &[1, 0]));
+            events.push(event(wheel + 120, 0xb0, &[64, 0]));
         }
+        events.sort_by_key(|e| e.tick);
         song.show_note_clips(0, true).unwrap();
         song.settle_note_clips(None).unwrap();
         let clip = &mut song.tracks[0].clips[0];
@@ -1562,7 +1566,8 @@ fn instrument_tracks_go_along_in_an_export() {
         if kept {
             assert_eq!(copies.len(), 2);
             assert_eq!((&*copies[0].name, &*copies[1].name), ("Quiet", "Quiet-02"));
-            assert_eq!(copies[0].ticks, 1920 * 2000);
+            let cut = wheel.min(1920);
+            assert_eq!(copies[0].ticks, cut * 2000);
             let first = copies[0].chunk;
             let second = copies[1].chunk;
             let moves = |i: usize| {
@@ -1573,13 +1578,13 @@ fn instrument_tracks_go_along_in_an_export() {
                     .collect::<Vec<_>>()
             };
             assert_eq!(moves(first), [(0, 64, 127), (1200 * 2000, 64, 0)]);
-            assert_eq!(moves(second), [(480 * 2000, 1, 32)]);
+            assert_eq!(moves(second), [(((wheel - cut) * 2000) as i64, 1, 32)]);
             assert_eq!(doc.notes[first].len(), 2);
             assert_eq!(doc.notes[second].len(), 1);
             let note = &doc.notes[second][0];
             assert_eq!(
                 (note.at, note.key, note.ticks, note.release),
-                (0, 60, 960 * 2000, 127)
+                (((1920 - cut) * 2000) as i64, 60, 960 * 2000, 127)
             );
         } else {
             assert!(copies.is_empty());
