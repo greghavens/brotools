@@ -16,6 +16,52 @@ pub(super) struct HostedAppend {
     delay: usize,
 }
 impl HostedAppend {
+    fn retain(&mut self, plugs: &brotools_hosting::Plugs, kept: &[Insert]) -> Option<()> {
+        use brotools_engine::plugins::Host;
+        let mut delay = 0usize;
+        for old in kept {
+            let f = old.foreign.as_ref()?;
+            if old.bypass
+                || !old.moves.is_empty()
+                || old.key.is_some()
+                || old.hardware.is_some()
+                || old.outside.is_some()
+                || f.instrument
+                || !f.automated.is_empty()
+                || !plugs.is_open(f.instance)
+            {
+                return None;
+            }
+            let host = plugs.hosting(f.instance)?;
+            if host.is_shown()
+                || host.is_outdated()
+                || host.accepts_notes()
+                || self
+                    .effects
+                    .iter()
+                    .any(|prior| Arc::ptr_eq(&prior.host, &host))
+            {
+                return None;
+            }
+            let clients = host.statuses();
+            let [first] = clients.as_slice() else {
+                return None;
+            };
+            if !first.is_processing() || !RetainedEffect::healthy(first) {
+                return None;
+            }
+            delay = delay.checked_add(host.latency())?;
+            self.effects.push(RetainedEffect {
+                host,
+                first: first.clone(),
+            });
+        }
+
+        // Delays add in series. Direct paths play in parallel and the
+        // shorter path is compensated up to the longest one.
+        self.delay = self.delay.max(delay);
+        Some(())
+    }
     pub(super) fn independent(&self, player: &Player) -> bool {
         player.latency() == self.delay && self.effects.iter().all(RetainedEffect::independent)
     }
@@ -689,93 +735,69 @@ impl Studio {
                     }
             })
     }
-    /// Only one direct audio track may have inserts. Every existing
-    /// effect must be hosted, unchanged and in its original position.
+    /// One built-in effect can join one of at most two direct hosted chains.
+    /// Retain every hosted client, including those on the unedited path.
     pub(super) fn hosted_append(&self, next: &Session) -> Option<HostedAppend> {
-        use brotools_engine::plugins::{Host, Role};
+        use brotools_engine::plugins::Role;
         let before = self.doc.as_ref()?;
         let play = self.playback.as_ref()?;
         if self.retiring.is_some()
             || play.stamp != self.hosts.stamp()
             || !self.ears.is_quiet()
             || !self.played_tracks().is_empty()
-            || before.grouping.uncompensated
-            || before
-                .tracks
-                .iter()
-                .enumerate()
-                .any(|(n, t)| self.arm.ready(n) || !t.props.outlets.is_empty())
-        {
-            return None;
-        }
-        let mut used = before
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| !t.inserts.is_empty());
-        let (n, t) = used.next()?;
-        let (added, kept) = next.tracks.get(n)?.inserts.split_last()?;
-        if used.next().is_some()
-            || next
-                .tracks
-                .iter()
-                .enumerate()
-                .any(|(i, t)| i != n && !t.inserts.is_empty())
-            || t.kind() != brotools_engine::Kind::Audio
-            || !self.direct_playback(before, n)
-            || t.props.automation.mode.writes()
             || self.riding.holds_plugins()
-            || kept.len() != t.inserts.len()
-            || kept.len() >= MAX_INSERTS
-            || added.role() != Some(Role::Audio)
-            || added.key.is_some()
-            || added.foreign.is_some()
-            || added.hardware.is_some()
-            || added.outside.is_some()
+            || before.grouping.uncompensated
+            || next.grouping.uncompensated
+            || next.sample_rate != before.sample_rate
+            || next.tracks.len() != before.tracks.len()
         {
             return None;
         }
         let plugs = self.hosts.plugs()?;
-        let mut effects = Vec::with_capacity(kept.len());
-        let mut delay = 0usize;
-        for (old, current) in t.inserts.iter().zip(kept) {
-            let f = old.foreign.as_ref()?;
-            if old != current
-                || old.bypass
-                || !old.moves.is_empty()
-                || old.key.is_some()
-                || old.hardware.is_some()
-                || old.outside.is_some()
-                || f.instrument
-                || !f.automated.is_empty()
-                || !plugs.is_open(f.instance)
+        let mut chain = HostedAppend {
+            effects: Vec::new(),
+            delay: 0,
+        };
+        let mut paths = 0;
+        let mut appended = false;
+        for (n, (t, after)) in before.tracks.iter().zip(&next.tracks).enumerate() {
+            if self.arm.ready(n) || !t.props.outlets.is_empty() || !after.props.outlets.is_empty() {
+                return None;
+            }
+            if t.inserts.is_empty() && after.inserts.is_empty() {
+                continue;
+            }
+            paths += 1;
+            if paths > 2
+                || t.inserts.is_empty()
+                || t.inserts.len() > MAX_INSERTS
+                || t.kind() != brotools_engine::Kind::Audio
+                || after.kind() != t.kind()
+                || !self.direct_playback(before, n)
+                || !self.direct_playback(next, n)
+                || !t.props.delay.is_plain()
+                || !after.props.delay.is_plain()
+                || t.props.automation.mode.writes()
+                || after.props.automation.mode.writes()
             {
                 return None;
             }
-            let host = plugs.hosting(f.instance)?;
-            if host.is_shown()
-                || host.is_outdated()
-                || host.accepts_notes()
-                || effects
-                    .iter()
-                    .any(|prior: &RetainedEffect| Arc::ptr_eq(&prior.host, &host))
-            {
-                return None;
+            if t.inserts != after.inserts {
+                let (added, kept) = after.inserts.split_last()?;
+                if appended || kept!=t.inserts || kept.len()>=MAX_INSERTS
+                    || added.role()!=Some(Role::Audio) || added.key.is_some()
+                    || added.foreign.is_some() || added.hardware.is_some()
+                    || added.outside.is_some()
+                    // The longer path can hide extra delay on the shorter one.
+                    || brotools_engine::insert_latency(std::slice::from_ref(added),&t.name,before.sample_rate).ok()?!=0
+                {
+                    return None;
+                }
+                appended = true;
             }
-            let clients = host.statuses();
-            let [first] = clients.as_slice() else {
-                return None;
-            };
-            if !first.is_processing() || !RetainedEffect::healthy(first) {
-                return None;
-            }
-            delay = delay.checked_add(host.latency())?;
-            effects.push(RetainedEffect {
-                host,
-                first: first.clone(),
-            });
+            chain.retain(plugs, &t.inserts)?;
         }
-        Some(HostedAppend { effects, delay })
+        appended.then_some(chain)
     }
     pub(super) fn timeline_instrument(&self, doc: &Session, track: usize) -> bool {
         self.direct_playback(doc, track) && self.inputs.thru_off && doc.tracks[track].midi.is_some()
