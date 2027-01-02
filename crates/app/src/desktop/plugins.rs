@@ -2435,6 +2435,23 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn tuner_locks_to_a_note_and_loads_alternate_tunings() -> Result<()> {
+        let mut desk = Desk::new(&["tuner"])?;
+        desk.click("F#4");
+        assert_eq!(desk.insert().params["target"], 66.);
+        assert_eq!(desk.insert().params["auto"], 0.);
+        desk.click("Strobe");
+        assert_eq!(desk.insert().params["mode"], 1.);
+        desk.click("…");
+        desk.click("Guitar Drop D");
+        desk.click("Done");
+        assert_eq!(desk.insert().params["chrm"], 0.);
+        assert_eq!(desk.insert().params["in01"], 38.);
+        desk.click("B3");
+        assert_eq!(desk.insert().params["target"], 59.);
+        Ok(())
+    }
+    #[test]
     fn settings_are_saved_listed_and_taken_up() -> Result<()> {
         let mut desk = Desk::new(&["comp"])?;
         let ratio = desk.find("Ratio") + vec2(0., 28.);
