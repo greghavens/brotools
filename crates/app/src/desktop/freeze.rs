@@ -925,13 +925,23 @@ impl Studio {
         let told = self.range_told(range.as_ref());
         let rate = self.doc.as_ref().map_or(0, |d| d.sample_rate);
         let doc = self.doc.as_ref();
-        let aside = doc.is_some_and(|d| d.have_aside(&self.freezer.commit.tracks, false));
+        let commit = &self.freezer.commit;
+        let aside = doc.is_some_and(|d| d.have_aside(&commit.tracks, false));
+        let partial = commit.up_to.is_some_and(|slot| {
+            commit
+                .tracks
+                .iter()
+                .filter_map(|&i| doc?.tracks.get(i))
+                .any(|t| t.inserts.len() > slot.saturating_add(1))
+        });
         self.freezer.outside = self.needs_real_time();
         egui::Modal::new("track render".into()).show(ctx, |ui| match dialog {
-            Dialog::Commit => {
-                self.freezer
-                    .commit_form(ui, (range.is_some(), aside), &mut ok, &mut cancel)
-            }
+            Dialog::Commit => self.freezer.commit_form(
+                ui,
+                (range.is_some(), aside, partial),
+                &mut ok,
+                &mut cancel,
+            ),
             Dialog::Bounce => self
                 .freezer
                 .bounce_form(ui, (rate, &told), &mut ok, &mut cancel),
@@ -1196,7 +1206,7 @@ impl Freezer {
     fn commit_form(
         &mut self,
         ui: &mut egui::Ui,
-        (ranged, aside): (bool, bool),
+        (ranged, aside, partial): (bool, bool, bool),
         ok: &mut bool,
         cancel: &mut bool,
     ) {
@@ -1227,6 +1237,9 @@ impl Freezer {
         group(ui, "Render Automation", |ui| {
             ui.checkbox(&mut options.volume, "Volume and Mute");
             ui.checkbox(&mut options.pan, "Pan");
+            if partial && (options.volume || options.pan) {
+                ui.label("The selected controls print before any remaining inserts and post-insert saturation. This can change the sound. Clear both boxes to keep the original order.");
+            }
         });
         group(ui, "Copy", |ui| {
             ui.checkbox(&mut options.sends, "Sends");
