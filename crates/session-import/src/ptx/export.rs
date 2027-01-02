@@ -672,9 +672,11 @@ pub fn export(
     // Bus and Instrument writers still address strips by name. Check
     // the source before stripping routing or dropping unsupported rows,
     // and the actual media after copying and resolving channel widths.
-    let direct_mono = missing.is_empty() && direct_mono(&whole, &now, &home);
-    let mut out = Original::blank(&path, raw, &project).write_export(&now, direct_mono)?;
-    missing.extend(out.notices.into_iter().map(|mut notice| {
+    let source = (missing.is_empty() && direct_mono(&whole, &now, &home))
+        .then(|| brotools_engine::sha256(&raw));
+    let mut out = Original::blank(&path, raw, &project).write_export(&now, source.is_some())?;
+    let notices = std::mem::take(&mut out.notices);
+    missing.extend(notices.into_iter().map(|mut notice| {
         if let Some(owner) = &mut notice.owner {
             let bus = now
                 .tracks
@@ -767,6 +769,9 @@ pub fn export(
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
     let opened = crate::open(&path, &Default::default())?;
+    if let Some(seed) = source {
+        newcomers::verify_mono(&seed, &out, &opened.session)?;
+    }
     if now.song.is_some() && Score::compile(&opened.session)?.start() != score.start() {
         return Err("the song start changed while assembling the session".into());
     }
