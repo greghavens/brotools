@@ -423,6 +423,57 @@ impl Studio {
     }
 }
 
+#[test]
+fn hold_spin_starts_on_the_press_without_pointer_motion() {
+    use egui::{Event, PointerButton};
+    let ctx = egui::Context::default();
+    let mut spin = Spin::default();
+    let mut time = 0.;
+    let mut frame = |events| {
+        time += 1. / 60.;
+        let mut press = None;
+        let output = ctx.run(
+            egui::RawInput {
+                events,
+                focused: true,
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 600.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    press = spin.menu(ui, false, true).1;
+                });
+            },
+        );
+        let text = |caption: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == caption => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        (press, text("Hold Spin"), text("Spin…"))
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let menu = frame(vec![]).2.expect("Spin menu");
+    frame(vec![Event::PointerMoved(menu)]);
+    frame(vec![button(menu, true)]);
+    frame(vec![button(menu, false)]);
+    frame(vec![]);
+    let hold = frame(vec![]).1.expect("Hold Spin in the open popup");
+    frame(vec![Event::PointerMoved(hold)]);
+    assert_eq!(frame(vec![button(hold, true)]).0, Some(true));
+    assert_eq!(frame(vec![]).0, Some(false));
+    assert_eq!(frame(vec![button(hold, false)]).0, None);
+}
+
 #[cfg(test)]
 fn spinning_room() -> Result<(hear::tests::Room, Source)> {
     let mut room = hear::tests::Room::new()?;
