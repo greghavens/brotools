@@ -198,7 +198,32 @@ impl GroupIndex {
         // have a second reference on another lane or in regroup history.
         // Require exclusive IDs both on the worker and before publishing.
         // Include the editor's automatic row subgroups in this check.
+        let mut parts = members.iter();
+        let overlap = match (parts.next(), parts.next(), parts.next()) {
+            (Some(&(a, i)), Some(&(b, j)), None) if a == b => {
+                let row = &doc.tracks[a].clips;
+                row[i].start < end(&row[j]) && row[j].start < end(&row[i])
+            }
+            _ => false,
+        };
+        if overlap {
+            // Adding an unrelated layer while rendering could change which
+            // part is audible. Check this both before and after the worker.
+            // Clip::span includes the whole outer group on either trim.
+            let span = doc.tracks[at.0].clips[at.1].span();
+            if inactive
+                || doc.tracks[at.0]
+                    .clips
+                    .iter()
+                    .filter(|c| c.start < span.end && end(c) > span.start)
+                    .count()
+                    != 2
+            {
+                return None;
+            }
+        }
         if inactive
+            || overlap
             || members
                 .iter()
                 .any(|&(t, i)| doc.tracks[t].clips[i].props.groups.len() > 1)
@@ -319,8 +344,18 @@ fn compatible_group(doc: &Session, members: &Clips, recording: &BTreeSet<usize>)
         } else {
             reference = Some(first);
         }
+        // Only two staggered layers of one map can overlap. Both play
+        // exactly the same source position through the overlap. Equal
+        // layers and crossfades sum, so leave those untouched.
+        let layered = !multi
+            && lane.owner == t
+            && matches!(clips.as_slice(), [a,b] if
+            a.start < b.start && b.start < end(a) && end(a)<end(b)
+            && a.props.groups.len() == 1 && b.props.groups.len() == 1
+            && a.props.layer != b.props.layer && a.fades.is_none() && b.fades.is_none());
         let mut end = span.start;
         for c in clips {
+            let overlapping = layered && c.start < end && c.start > span.start;
             if !editable(Some(lane), c)
                 || !c.props.ungrouped.is_empty()
                 || c.props.channel.is_some()
@@ -332,12 +367,13 @@ fn compatible_group(doc: &Session, members: &Clips, recording: &BTreeSet<usize>)
                 || c.right != first.right
                 || c.props.warp != first.props.warp
                 || c.frames == 0
-                || c.start != end
-                || first.offset.checked_add(end - span.start) != Some(c.offset)
+                || (c.start != end && !overlapping)
+                || c.start < span.start
+                || first.offset.checked_add(c.start - span.start) != Some(c.offset)
             {
                 return false;
             }
-            let Some(next) = end.checked_add(c.frames) else {
+            let Some(next) = c.start.checked_add(c.frames) else {
                 return false;
             };
             end = next;
@@ -884,6 +920,87 @@ impl Rendered {
         }
         drop(pending_group);
         assert!(!path.exists());
+
+        // Two overlapping layers still address the same output frame.
+        // Compare playback with the updated full render, in both orders.
+        for layer in [1, -1] {
+            let mut stack = grouped.clone();
+            stack.tracks[0].mute = true;
+            stack.tracks[2].mute = false;
+            stack.tracks[2].clips[0].frames += 256;
+            stack.tracks[2].clips[0].props.layer = layer;
+            assert!(stack.tracks[2].clips.iter().all(|c| c.span() == span));
+            let batch = prepare(stack.clone());
+            assert_eq!(batch.changes.len(), 2);
+            assert_eq!(batch.files.len(), 1);
+            let generated = batch.files[0].to_path_buf();
+            let mut result = stack.clone();
+            assert!(batch.stage(&mut result, &inside)?);
+            assert_eq!(
+                stack.tracks[2].audible_parts(),
+                result.tracks[2].audible_parts()
+            );
+            for (c, old) in result.tracks[2].clips.iter().zip(&stack.tracks[2].clips) {
+                assert_ne!(c.media, old.media);
+                assert_eq!(c.media, result.tracks[2].clips[0].media);
+                assert_eq!(c.props.groups, old.props.groups);
+                assert_eq!(c.props.layer, old.props.layer);
+                assert_eq!(
+                    (c.start, c.offset, c.frames),
+                    (old.start, old.offset, old.frames)
+                );
+            }
+            let play = |doc: &Session| -> Result<_> {
+                let mut player = doc.audition(project, &mut MediaPool::default())?;
+                player.play();
+                let mut out = vec![[0.; 2]; span.end as usize];
+                player.render(&mut out);
+                Ok(out)
+            };
+            let mixed = play(&result)?;
+            assert!(mixed.iter().any(|x| x[0] != 0.));
+            let whole = &mut result.tracks[2].clips;
+            whole.truncate(1);
+            whole[0].frames = span.end - span.start;
+            whole[0].props.groups.clear();
+            assert!(mixed == play(&result)?);
+            for kind in 0..7 {
+                let mut stale = stack.clone();
+                let row = &mut stale.tracks[2].clips;
+                match kind {
+                    0 => row[1].props.layer = layer,
+                    1 => row[1].offset += 1,
+                    2 => row[1].props.lock.time = true,
+                    3 => row[1].props.warp.as_mut().unwrap().cents += 1,
+                    _ => {
+                        let mut extra = row[1].clone();
+                        extra.props.groups.clear();
+                        extra.props.warp = None;
+                        if kind == 5 {
+                            extra.start = span.start + 1;
+                            extra.frames = 8;
+                            assert!(end(&extra) < row[1].start);
+                        } else if kind == 6 {
+                            extra.start = span.end - 9;
+                            extra.frames = 8;
+                            assert!(extra.start > end(&row[0]));
+                        }
+                        row.push(extra);
+                    }
+                }
+                let prior = stale.clone();
+                assert!(batch.stage(&mut stale, &inside).is_err());
+                assert_eq!(stale, prior);
+                let skipped = prepare(stale);
+                assert!(
+                    skipped.changes.is_empty()
+                        && skipped.files.is_empty()
+                        && skipped.issue.is_none()
+                );
+            }
+            drop(batch);
+            assert!(!generated.exists());
+        }
 
         // The nested tail has a nonzero source anchor. Grouping all
         // trims twice also exercises a third level with a different span.
