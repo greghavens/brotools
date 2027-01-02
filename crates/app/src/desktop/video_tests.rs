@@ -281,3 +281,92 @@ fn movie_bounce_keeps_partial_frames_and_the_stereo_mix() -> Result<()> {
     assert_eq!(&reader.picture(0)?.pixels[..4], &[0, 10, 20, 255]);
     Ok(())
 }
+
+#[test]
+fn video_lanes_keep_independent_edits_and_one_main_picture() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut w = Window::new()?;
+    let first = dir.path().join("A.mov");
+    let second = dir.path().join("B.mov");
+    std::fs::write(&first, movie(50))?;
+    std::fs::write(&second, movie(20))?;
+    w.studio
+        .take_video(Box::new(movie::open(&first)?), Place::Start, false);
+    fn tracks(w: &Window) -> &brotools_engine::video::Video {
+        w.studio.doc.as_ref().unwrap().video.as_ref().unwrap()
+    }
+    assert!(serde_json::to_value(tracks(&w))?.get("others").is_none());
+    w.studio.videos.destination = Destination::New;
+    w.studio
+        .take_video(Box::new(movie::open(&second)?), Place::Start, false);
+    assert_eq!(w.studio.end, 96_000);
+    assert_eq!(tracks(&w).end(48_000), 38_400);
+    let frame = |w: &mut Window, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(720., 400.))),
+            events,
+            ..Default::default()
+        };
+        let _ = w.ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let row = Rect::from_min_size(pos2(10., 10.), vec2(680., 2. * HIGH));
+                w.studio.video_lane(
+                    ui,
+                    (row, 130.),
+                    |at| 130. + at as f32 / 100.,
+                    |x| ((x - 130.) * 100.) as u64,
+                    None,
+                );
+            });
+        });
+    };
+    frame(&mut w, vec![]);
+    let pos = pos2(212., 10. + 1.5 * HIGH);
+    frame(&mut w, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(
+            &mut w,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }],
+        );
+    }
+    assert_eq!(w.studio.videos.lane, 1);
+    assert_eq!(w.studio.videos.chosen, Some(0));
+    for cut in [Cut::Mute(0), Cut::Move(0, 1920)] {
+        w.studio.cut_video(Cut::Lane(1, Box::new(cut)));
+    }
+    assert!(tracks(&w).at(1920, 48000).is_some());
+    w.studio.cut_video(Cut::Offline);
+    assert!(tracks(&w).offline);
+    let before = w.studio.doc.clone().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Session>(&serde_json::to_vec(&before)?)?,
+        before
+    );
+    w.studio.cut_video(Cut::Main(1));
+    assert!(!tracks(&w).offline);
+    assert!(tracks(&w).lane(1).unwrap().offline);
+    assert!(tracks(&w).at(1920, 48000).is_none());
+    assert_eq!(tracks(&w).clips[0].start, 1920);
+    assert!(tracks(&w).clips[0].muted);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.studio.doc.as_ref(), Some(&before));
+    // Like pressing Online, explicitly making a track main resumes video.
+    for _ in 0..2 {
+        w.studio.cut_video(Cut::Main(1));
+        assert!(!tracks(&w).offline);
+    }
+    assert_eq!(tracks(&w).name, before.video.as_ref().unwrap().name);
+    w.studio.videos.destination = Destination::Other(0);
+    w.studio
+        .take_video(Box::new(movie::open(&second)?), Place::Start, false);
+    assert_eq!(tracks(&w).others[0].clips.len(), 2);
+    w.studio.cut_video(Cut::Remove);
+    assert_eq!(tracks(&w).clips.len(), 2);
+    assert!(tracks(&w).others.is_empty());
+    Ok(())
+}

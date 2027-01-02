@@ -16,6 +16,7 @@ const FORMAT: u32 = 1;
 /// Of posts that say what versions before this one do not know.
 const LATER: u32 = 2;
 const WITH_VIDEO: u32 = 3;
+const WITH_LANES: u32 = 4;
 /// What is not a track and is there once in a session, by the name it has for everybody.
 pub const TEMPO: &str = "00000000000000000000000000000001";
 pub const MARKERS: &str = "00000000000000000000000000000002";
@@ -363,6 +364,12 @@ impl What {
     /// Versions before this one say of the later format that they do not know it.
     fn format(&self) -> u32 {
         if self.track() == Some(VIDEO) {
+            if let Self::Track(v) = self
+                && let Some(Thing::Video(Some(video))) = &v.thing
+                && !video.others.is_empty()
+            {
+                return WITH_LANES;
+            }
             return WITH_VIDEO;
         }
         let new = match self {
@@ -411,7 +418,7 @@ impl Post {
             "join", "take", "release", "request", "withdraw", "without", "leave", "track", "say",
         ];
         let post = match serde_json::from_slice::<Self>(own) {
-            Ok(post) if (FORMAT..=WITH_VIDEO).contains(&post.format) => post,
+            Ok(post) if (FORMAT..=WITH_LANES).contains(&post.format) => post,
             // It is whole. Who made it and when stays the same in later versions of the
             // program, and so does what it is about. Only those can do what is not known.
             other => {
@@ -420,7 +427,7 @@ impl Post {
                 let what = what.and_then(|o| o.iter().next());
                 let name = what.map(|o| o.0.as_str()).or_else(|| head.what.as_str());
                 let name = name.ok_or("it is damaged")?;
-                if head.format <= WITH_VIDEO && (head.format < FORMAT || KNOWN.contains(&name)) {
+                if head.format <= WITH_LANES && (head.format < FORMAT || KNOWN.contains(&name)) {
                     return Err(match other {
                         Err(e) => format!("it is damaged: {e}").into(),
                         Ok(_) => "it was made by another version of Bro Tools".into(),
@@ -458,7 +465,7 @@ impl Post {
             let known = THINGS[thing.place()].0 == version.track;
             let media = match thing {
                 Thing::Video(video) => {
-                    self.format == WITH_VIDEO && version.movie_files(video.as_deref())
+                    self.format == self.what.format() && version.movie_files(video.as_deref())
                 }
                 _ => version.media.is_empty(),
             };
@@ -890,7 +897,7 @@ impl Version {
             .collect::<BTreeSet<_>>();
         let used = video
             .into_iter()
-            .flat_map(|v| v.clips.iter().map(|s| s.media.as_os_str().to_owned()))
+            .flat_map(|v| v.shots().map(|s| s.media.as_os_str().to_owned()))
             .collect::<BTreeSet<_>>();
         listed.len() == self.media.len() && listed == used
     }
@@ -905,7 +912,7 @@ impl Version {
         let mut video = video.clone();
         if let Some(v) = &mut video {
             v.validate()?;
-            for shot in &mut v.clips {
+            for shot in v.shots_mut() {
                 shot.media = Path::new(MOVIES).join(&shot.media);
             }
         }
@@ -1246,7 +1253,7 @@ impl Session {
         if let Some(track) = &mut video {
             track.validate()?;
             let mut seen = BTreeMap::<PathBuf, String>::new();
-            for shot in &mut track.clips {
+            for shot in track.shots_mut() {
                 let file = video::movie_file(&shot.media, project);
                 if let Some(name) = seen.get(&file) {
                     shot.media = name.into();

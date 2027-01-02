@@ -395,8 +395,9 @@ fn shared_video_follows_content_and_keeps_local_changes() -> Result<()> {
     let mut shot = Video {
         name: "Scene".into(),
         clips: vec![],
-        offline: false,
+        offline: true,
         pictures: true,
+        others: vec![],
     };
     let timing = video::Timing {
         clock: 25,
@@ -417,6 +418,13 @@ fn shared_video_follows_content_and_keeps_local_changes() -> Result<()> {
     mask.count = 1;
     mask.muted = true;
     shot.clips.push(mask);
+    let mut secondary = shot.clips[0].clone();
+    secondary.start = 200_000;
+    shot.others.push(video::Secondary {
+        name: "Second lane".into(),
+        clips: vec![secondary],
+        pictures: false,
+    });
     ann.video = Some(Box::new(shot));
     let stake = ann.post_video(&source, None, &mut reader)?;
     ann.set_thing(stake.clone())?;
@@ -463,6 +471,11 @@ fn shared_video_follows_content_and_keeps_local_changes() -> Result<()> {
     );
     let imported = ben.video.as_ref().unwrap();
     assert_eq!(imported.clips.len(), 2);
+    assert!(imported.offline);
+    assert_eq!(imported.others.len(), 1);
+    assert_eq!(imported.others[0].clips[0].media, imported.clips[0].media);
+    assert_eq!(imported.others[0].clips[0].start, 200_000);
+    assert!(ben.end()? > 200_000);
     assert_eq!(imported.at(2300, 48000), None);
     assert_eq!(
         imported.clips[0].timing,

@@ -215,6 +215,13 @@ enum Place {
     Start,
     Insertion,
 }
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Destination {
+    #[default]
+    Main,
+    New,
+    Other(usize),
+}
 enum Asked {
     Optimize(optimized::Dialog),
     /// It is being looked into.
@@ -265,6 +272,9 @@ pub(super) struct Videos {
     small: BTreeMap<Which, Option<egui::TextureHandle>>,
     asked: Option<Asked>,
     chosen: Option<usize>,
+    lane: usize,
+    destination: Destination,
+    thumbnails: Vec<Which>,
     hold: Option<Hold>,
 }
 
@@ -345,6 +355,7 @@ impl Studio {
         }
     }
     fn look_into_video(&mut self, path: PathBuf) {
+        self.videos.destination = Destination::Main;
         let (say, said) = sync_channel(1);
         let thread = std::thread::Builder::new().name("video file".into());
         let work = move || _ = say.send(movie::open(&path).map_err(|e| e.to_string()));
@@ -398,6 +409,30 @@ impl Studio {
                     }
                     if !movie.is_own() && movie::ffmpeg().is_none() {
                         ui.colored_label(C::LIGHT_RED, movie::MISSING);
+                    }
+                    if let Some(video) = self.doc.as_ref().and_then(|d| d.video.as_ref()) {
+                        let to = &mut self.videos.destination;
+                        let title = match *to {
+                            Destination::Main => format!("{} · Main", video.name),
+                            Destination::New => "New Main Video Track".to_owned(),
+                            Destination::Other(i) => video
+                                .others
+                                .get(i)
+                                .map_or_else(|| "Missing track".into(), |v| v.name.clone()),
+                        };
+                        egui::ComboBox::from_label("Video Track")
+                            .selected_text(title)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(to, Destination::New, "New Main Video Track");
+                                ui.selectable_value(
+                                    to,
+                                    Destination::Main,
+                                    format!("{} · Main", video.name),
+                                );
+                                for (i, track) in video.others.iter().enumerate() {
+                                    ui.selectable_value(to, Destination::Other(i), &track.name);
+                                }
+                            });
                     }
                     ui.label("Location");
                     skin::radio_value(ui, &mut place, Place::Start, "Session Start");
@@ -497,7 +532,7 @@ impl Studio {
             let own = (seconds * f64::from(before.sample_rate)).round() as u64;
             at.saturating_add(own)
         };
-        next.cut_video(&Cut::Add(Shot {
+        let shot = Shot {
             media: movie.path.clone(),
             start: late(movie.late),
             first: 0,
@@ -506,7 +541,13 @@ impl Studio {
             pace: movie.pace,
             timing: movie.timing.clone(),
             muted: false,
-        }))?;
+        };
+        let edit = match self.videos.destination {
+            Destination::New => Cut::NewTrack(shot),
+            Destination::Main => Cut::Add(shot),
+            Destination::Other(index) => Cut::Lane(index + 1, Box::new(Cut::Add(shot))),
+        };
+        next.cut_video(&edit)?;
         if let Some(sound) = sound {
             let folder = sound.path().parent().ok_or("no folder")?.to_owned();
             let name = movie.path.file_stem().unwrap_or_default().to_string_lossy();
@@ -581,6 +622,7 @@ impl Studio {
         let old = self.sight();
         if select {
             self.select_time(first..if whole { last } else { first });
+            self.videos.lane = 0;
             self.videos.chosen = Some(from);
         }
         if zoom || (first as f64) < old.first() || first as f64 >= old.first() + old.visible() {
@@ -647,7 +689,7 @@ impl Studio {
                             paint.rect_filled(
                                 r,
                                 2.,
-                                if state.chosen == Some(i) {
+                                if state.lane == 0 && state.chosen == Some(i) {
                                     C::from_rgb(130, 178, 224)
                                 } else {
                                     C::from_gray(48)
@@ -877,9 +919,51 @@ impl Studio {
         frame: impl Fn(f32) -> u64,
         grid: Option<brotools_engine::midi::Grid>,
     ) -> Option<Action> {
+        let count = 1 + self.doc.as_ref()?.video.as_ref()?.others.len();
+        let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(row).id_salt("video tracks"));
+        panel.set_clip_rect(ui.clip_rect().intersect(row));
+        panel.spacing_mut().item_spacing.y = 0.;
+        let mut action = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(row.height())
+            .show_rows(&mut panel, HIGH, count, |ui, range| {
+                for index in range {
+                    let (row, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), HIGH),
+                        egui::Sense::hover(),
+                    );
+                    let event = ui
+                        .push_id(index, |ui| {
+                            self.video_row(ui, (row, left, index), &x, &frame, grid)
+                        })
+                        .inner;
+                    action = event.or(action.take());
+                }
+            });
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.videos.hold = None;
+        }
+        let wanted = std::mem::take(&mut self.videos.thumbnails);
+        self.ask_small(ui.ctx(), wanted);
+        action
+    }
+    fn video_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        (row, left, index): (Rect, f32, usize),
+        x: impl Fn(u64) -> f32,
+        frame: impl Fn(f32) -> u64,
+        grid: Option<brotools_engine::midi::Grid>,
+    ) -> Option<Action> {
         let doc = self.doc.as_ref()?;
-        let (hz, video) = (doc.sample_rate, doc.video.clone()?);
-        let uneven = self.uneven_words();
+        let hz = doc.sample_rate;
+        let video = Box::new(doc.video.as_ref()?.lane(index)?);
+        let uneven = if index == 0 {
+            self.uneven_words()
+        } else {
+            None
+        };
         let p = ui.painter_at(row);
         p.rect_filled(row, 0., C::from_gray(24));
         let head = Rect::from_min_max(row.min, pos2(left, row.bottom()));
@@ -897,6 +981,7 @@ impl Studio {
             ink,
         );
         let state = match (video.offline, uneven.is_some()) {
+            _ if index != 0 => "Secondary",
             (true, _) => "Offline",
             (_, true) => "Check frame rate",
             _ => "Online",
@@ -921,7 +1006,19 @@ impl Studio {
             imports |= ui.button("Import Video…").clicked();
             ui.separator();
             for (name, on, what) in [
-                ("Online", !video.offline, Cut::Offline),
+                (
+                    if index == 0 {
+                        "Online"
+                    } else {
+                        "Make Main Video Track"
+                    },
+                    !video.offline,
+                    if index == 0 {
+                        Cut::Offline
+                    } else {
+                        Cut::Main(index)
+                    },
+                ),
                 ("Frames View", video.pictures, Cut::Pictures),
             ] {
                 if skin::radio(ui, on, name).clicked() {
@@ -963,11 +1060,13 @@ impl Studio {
         if touch.secondary_clicked() {
             // The menu is for the clip here, or for none.
             let at = touch.interact_pointer_pos();
+            self.videos.lane = index;
             self.videos.chosen = at.and_then(find).map(|c| c.0);
         }
         if touch.drag_started_by(egui::PointerButton::Primary)
             && let Some(at) = ui.input(|i| i.pointer.press_origin())
         {
+            self.videos.lane = index;
             self.videos.hold = find(at).map(|(n, own)| {
                 self.videos.chosen = Some(n);
                 match edge(own, at.x) {
@@ -977,7 +1076,8 @@ impl Studio {
             });
         }
         let mut drawn = video.clips.clone();
-        if let Some(hold) = self.videos.hold
+        if self.videos.lane == index
+            && let Some(hold) = self.videos.hold
             && let Some(at) = ui.input(|i| i.pointer.latest_pos())
         {
             let what = match hold {
@@ -1013,7 +1113,7 @@ impl Studio {
             if !seen.is_positive() {
                 continue;
             }
-            let chosen = self.videos.chosen == Some(n);
+            let chosen = self.videos.lane == index && self.videos.chosen == Some(n);
             let ink = match (own.muted, chosen) {
                 (true, _) => C::from_gray(90),
                 (_, true) => C::from_rgb(150, 170, 220),
@@ -1021,7 +1121,7 @@ impl Studio {
             };
             p.rect_filled(seen, 2., ink);
             let file = movie_file(&own.media, &self.path);
-            if video.pictures && !video.offline {
+            if video.pictures && (index != 0 || !video.offline) {
                 let first = ((seen.left() - whole.left()) / SMALL) as u32;
                 let count = (seen.width() / SMALL) as u32 + 2;
                 for slot in first..first + count {
@@ -1055,11 +1155,12 @@ impl Studio {
             p.rect_filled(plate, 1., C::from_black_alpha(170));
             p.galley(at, name, C::WHITE);
         }
-        self.ask_small(ui.ctx(), wanted);
+        self.videos.thumbnails.extend(wanted);
         let mut action = None;
         if touch.clicked()
             && let Some(at) = touch.interact_pointer_pos()
         {
+            self.videos.lane = index;
             self.videos.chosen = find(at).map(|c| c.0);
             action = Some(Action::Place(frame(at.x)));
         }
@@ -1092,6 +1193,9 @@ impl Studio {
         }
         if imports {
             self.ask_video();
+            if index > 0 && matches!(self.videos.asked, Some(Asked::Looks(_))) {
+                self.videos.destination = Destination::Other(index - 1);
+            }
         }
         if spots {
             let since = video.at(cursor, hz).map(|v| v.2);
@@ -1100,7 +1204,15 @@ impl Studio {
         if let (Some(grid), Some(Cut::Move(_, at) | Cut::Trim(_, _, at))) = (grid, &mut cut) {
             *at = self.score.snap(*at, hz, grid);
         }
-        cut.map(|cut| edits::Command::Video(cut).into()).or(action)
+        cut.map(|cut| {
+            let edit = if index == 0 || matches!(cut, Cut::Main(_)) {
+                cut
+            } else {
+                Cut::Lane(index, Box::new(cut))
+            };
+            edits::Command::Video(edit).into()
+        })
+        .or(action)
     }
     /// Small pictures for the timeline, of movies that are read here.
     fn ask_small(&mut self, ctx: &egui::Context, wanted: Vec<Which>) {

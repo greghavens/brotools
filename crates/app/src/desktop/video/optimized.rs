@@ -48,6 +48,7 @@ impl Studio {
             .add_filter("Movies", &["mov", "mp4", "m4v", "avi", "mxf"])
             .pick_file()
         {
+            self.videos.destination = Destination::Main;
             self.videos.asked = Some(Asked::Optimize(Dialog::Options(file, Size::Original, true)));
         }
     }
