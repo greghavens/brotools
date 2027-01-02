@@ -329,9 +329,9 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
     return media, source
 
 
-def shared_fixture(root, width, issue=None):
+def shared_fixture(root, width, issue=None, linked=False):
     # File slot 1 is the RIGHT stream. The edit requests it first.
-    media, source = fixture(root, False, 1, 2, "descriptor_embedded")
+    media, source = fixture(root, linked, 1, 2, "descriptor_pair" if linked else "descriptor_embedded")
     media.unlink()
     (root / "Right.wav").unlink()
     bits = width * 8
@@ -366,8 +366,19 @@ def shared_fixture(root, width, issue=None):
                 desc["Locator"].append(loc)
             children.append(desc)
         mob.descriptor["FileDescriptors"].value = children
-        data = next(iter(f.content.essencedata)).open("w")
-        data.write(samples if issue == "raw" else stream[:-1] if issue == "short" else stream)
+        data = samples if issue == "raw" else stream[:-1] if issue == "short" else stream
+        if linked or issue == "both":
+            names = ["Shared pair.wav"]
+            if issue == "ambiguous":
+                names.append("Other.wav")
+            for name in names:
+                loc = f.create.NetworkLocator()
+                loc["URLString"].value = "file:///Audio/" + quote(name)
+                mob.descriptor["Locator"].append(loc)
+                if issue != "absent":
+                    (root / name).write_bytes(data)
+        if not linked:
+            next(iter(f.content.essencedata)).open("w").write(data)
     return source
 
 
@@ -525,10 +536,13 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
 
     def test_shared_stereo(self):
-        for width in (2, 3, 4):
-            with self.subTest(width=width), tempfile.TemporaryDirectory() as directory:
+        for linked, width in ((l, w) for l in (False, True) for w in (2, 3, 4)):
+            with self.subTest(linked=linked, width=width), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                source = shared_fixture(root, width)
+                source = shared_fixture(root, width, linked=linked)
+                stereo = root / "Shared pair.wav"
+                if linked:
+                    audio = stereo.read_bytes()
                 original = source.read_bytes()
                 dest = root / "new"
                 result = convert(source, dest)
@@ -538,6 +552,12 @@ class RoundTrip(unittest.TestCase):
                 report = json.loads((dest / "Import.json").read_bytes())
                 self.assertEqual([(a["slot_id"], a["physical_track"]) for a in report["assets"]],
                                  [(1, 2), (17, 1)])
+                if linked:
+                    saved, = {a["shared_wave"] for a in report["assets"]}
+                    self.assertEqual((dest / saved).read_bytes(), audio)
+                    self.assertEqual(stereo.read_bytes(), audio)
+                    self.assertEqual({a["linked_name"] for a in report["assets"]}, {stereo.name})
+                    stereo.unlink()
                 for asset, sign in zip(report["assets"], (1, -1)):
                     with wave.open(str(dest / asset["path"]), "rb") as reader:
                         self.assertEqual((reader.getnchannels(), reader.getsampwidth()), (1, width))
@@ -551,16 +571,18 @@ class RoundTrip(unittest.TestCase):
                 samples = list(struct.iter_unpack("<ff", data[data.index(b"data") + 8:]))
                 pairs = [(2, 2), (3, 3), (4, 4), (8, 2), (4, -4), (5, -5), (2, 2), (0, 0), (0, 0)]
                 self.assertEqual(samples, [(l / 16, r / 16) for l, r in pairs])
-        for issue in ("codec", "mask", "raw", "short", "depth", "locator", "missing", "duplicate"):
-            with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
+        invalid = ("codec", "mask", "raw", "short", "depth", "locator", "missing", "duplicate")
+        for linked, issue in ([(False, i) for i in (*invalid, "both")] +
+                              [(True, i) for i in (*invalid, "absent", "ambiguous")]):
+            with self.subTest(linked=linked, issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                source = shared_fixture(root, 2, issue)
-                before = source.read_bytes()
+                source = shared_fixture(root, 2, issue, linked)
+                before = {p.name: p.read_bytes() for p in root.iterdir()}
                 result = convert(source, root / "new")
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("MultipleDescriptor", result.stderr)
-                self.assertEqual(source.read_bytes(), before)
-                self.assertEqual(list(root.iterdir()), [source])
+                expected = "missing or ambiguous" if issue in ("absent", "ambiguous") else "MultipleDescriptor"
+                self.assertIn(expected, result.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
 
     def test_terminal_mappings(self):
         for linked in (False, True):
