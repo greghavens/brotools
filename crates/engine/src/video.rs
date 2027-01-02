@@ -364,7 +364,11 @@ impl Video {
                 video.pictures ^= true;
                 "Changed the view of the video track"
             }
-            Cut::Add(_) | Cut::NewTrack(_) | Cut::Main(_) | Cut::Lane(..) | Cut::Remove => {
+            Cut::Add(ref shot) => {
+                video.clips.push(shot.clone());
+                "Video imported"
+            }
+            Cut::NewTrack(_) | Cut::Main(_) | Cut::Lane(..) | Cut::Remove => {
                 return Err("choose a video track first".into());
             }
         };
