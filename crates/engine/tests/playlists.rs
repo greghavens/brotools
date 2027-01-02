@@ -489,8 +489,54 @@ fn matching_alternates() -> Result<()> {
             .replacement(&b.path)
             .is_err()
     );
+    let mut neighbor = clip("K.wav", 550, 600, 100);
+    neighbor.fades = Some(Fades {
+        first: 600,
+        end: 700,
+        fade_in: 50,
+        fade_out: 0,
+        in_shape: Default::default(),
+        out_shape: Default::default(),
+    });
+    doc.tracks[0].clips[1] = neighbor.clone();
+    assert!(
+        doc.matching_alternates((0, 0), rule)?[0]
+            .replacement(&b.path)
+            .is_err()
+    );
+    doc.tracks[take].clips[0].frames = 600;
+    let swapped = doc.matching_alternates((0, 0), rule)?[0].replacement(&b.path)?;
+    assert!(swapped.crossfades(&neighbor));
+    for i in 0..600 {
+        assert_eq!(
+            swapped.fades.unwrap().level(i + 20),
+            doc.tracks[0].clips[0].fades.unwrap().level(i)
+        );
+    }
+    assert_eq!(doc.tracks[take].clips[0], alt);
     doc.tracks[0].clips[0].props.lock.edit = true;
     assert!(doc.matching_alternates((0, 0), rule).is_err());
+    let mut before = doc.tracks[0].clips[0].clone();
+    before.muted = false;
+    before.props.lock.edit = false;
+    doc.tracks = vec![track("Reference", vec![before, neighbor])];
+    doc.loose.clear();
+    let expected = b.render()?;
+    let original = hound::WavReader::open(b.dir.path().join("K.wav"))?;
+    let mut writer = hound::WavWriter::create(b.dir.path().join("Shift.wav"), original.spec())?;
+    for _ in 0..20 {
+        writer.write_sample(0f32)?;
+    }
+    for sample in original.into_samples::<f32>() {
+        writer.write_sample(sample?)?;
+    }
+    writer.finalize()?;
+    let mut next = swapped;
+    next.muted = false;
+    next.media = "Shift.wav".into();
+    b.doc.tracks[0].clips[0] = next;
+    assert!(expected[550..600].iter().any(|x| x[0] != 0.));
+    assert_eq!(b.render()?, expected);
     Ok(())
 }
 
