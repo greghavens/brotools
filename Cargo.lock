@@ -475,6 +475,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "winapi-util",
+ "xml-rs",
 ]
 
 [[package]]
