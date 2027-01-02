@@ -52,7 +52,10 @@ fn apply(
     match spec.id {
         "notestack" => stack(v, &note, chance).for_each(to),
         "pitchcontrol" => pitch(v, note, scales).into_iter().for_each(to),
-        _ => Some(velocity(v, note, chance(0))).into_iter().for_each(to),
+        _ if v[19] as u8 == 1 => Some(note).into_iter().for_each(to),
+        _ => Some(velocity(v, note, chance(0), 1.))
+            .into_iter()
+            .for_each(to),
     }
 }
 /// The same effects for notes that come one by one. Allocates only in `new`.
@@ -86,6 +89,27 @@ impl Touch {
         let mut both = [self.notes.capacity(), self.next.capacity()];
         both.sort_unstable();
         both
+    }
+    /// One release per source strike, including stacked notes. The key
+    /// filter uses the input key, and the velocity range uses the release.
+    pub(crate) fn release(&self, key: u8, velocity: u8, index: usize) -> Option<u8> {
+        let mut off = Note {
+            key,
+            velocity,
+            on: index,
+            off: None,
+            start: 0,
+            stop: 0,
+            channel: 0,
+        };
+        let mut enabled = false;
+        for (place, spec, v) in &self.steps {
+            if spec.id == "velocitycontrol" && v[19] > 0.5 {
+                enabled = true;
+                off = self::velocity(v, off, chance(*place, index, 1), 0.);
+            }
+        }
+        enabled.then_some(off.velocity)
     }
     /// What the instrument gets for a note. More than can sound are left out.
     pub fn strike(&mut self, note: Note, scales: &[(u64, u16)]) -> &[Note] {
@@ -225,7 +249,7 @@ fn along(note: Note, scale: u16, steps: i32) -> Option<Note> {
     moved(&note, key - from)
 }
 // ranges, mode, set, add, subtract, scale %, limit, low, high, randomize, amount %, alone
-fn velocity(v: &[f32], note: Note, chance: f32) -> Note {
+fn velocity(v: &[f32], note: Note, chance: f32, floor: f32) -> Note {
     if !chosen(v, &note) || v[8] < 0.5 && v[18] < 0.5 {
         return note;
     }
@@ -243,5 +267,8 @@ fn velocity(v: &[f32], note: Note, chance: f32) -> Note {
     if v[13] > 0.5 {
         to = to.clamp(v[14].min(v[15]), v[15].max(v[14]));
     }
-    at(note, to)
+    Note {
+        velocity: to.round().clamp(floor, 127.) as u8,
+        ..note
+    }
 }

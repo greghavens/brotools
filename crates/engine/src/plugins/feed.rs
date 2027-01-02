@@ -34,6 +34,43 @@ const WINDOW: u64 = 64;
 /// first of one event.
 type Spot = (i128, usize, u8);
 
+#[test]
+fn release_only_velocity_keeps_the_strike_and_can_reach_zero() -> Result<()> {
+    let doc: Session = serde_json::from_str(
+        r#"{"version":1,"sample_rate":48000,"tracks":[
+        {"name":"Keys","gain":1,"balance":0,"mute":false,"clips":[],
+        "midi":{"format":1,"ppq":960,"events":[
+          {"tick":0,"status":144,"data":[60,100]},
+          {"tick":960,"status":128,"data":[60,12]},
+          {"tick":960,"status":255,"meta":47,"data":[]}]}}]}"#,
+    )?;
+    let mut doc = doc;
+    let mut effect = super::Insert::new("velocitycontrol");
+    effect.params.extend([
+        ("apply".into(), 1.),
+        ("mode".into(), 3.),
+        ("subtract".into(), 16.),
+    ]);
+    doc.tracks[0].inserts.push(effect);
+    let score = Score::compile(&doc)?;
+    for whole in [false, true] {
+        let result = cues(&doc, 0, &score.notes[0], &score, 0, whole)?;
+        assert!(
+            result
+                .cues
+                .iter()
+                .any(|c| matches!(c.act, Act::On { velocity: 100, .. }))
+        );
+        assert!(
+            result
+                .cues
+                .iter()
+                .any(|c| matches!(c.act, Act::Off { release: 0, .. }))
+        );
+    }
+    Ok(())
+}
+
 /// Everything an instrument on this track plays, in order. It comes so many frames later, or
 /// earlier below zero. `whole` has all that is written, and the pedal as it is, for plug-ins
 /// of others. For ours the notes are as long as the pedal holds them.
@@ -54,6 +91,7 @@ pub fn cues(
     let events = events.unwrap_or_default();
     let place = |frame: u64| i128::from(frame) + i128::from(later);
     let real = || notes.iter().enumerate().filter(|(_, n)| n.stop > n.start);
+    let releases = super::Touch::new(&doc.tracks[track].inserts);
     let mut modes = BTreeMap::<(u8, u64), Vec<usize>>::new();
     for (i, e) in events.iter().enumerate().filter(|_| whole) {
         if e.status >> 4 == 11 && matches!(e.data[0], 120 | 123..=127) {
@@ -94,6 +132,15 @@ pub fn cues(
         let release = note.off.and_then(|n| events.get(n));
         let release = release.filter(|e| e.status >> 4 == 8);
         let release = release.map_or(RELEASE, |e| e.data[1]);
+        let source = events
+            .get(note.on)
+            .filter(|e| e.status >> 4 == 9)
+            .and_then(|e| e.data.first())
+            .copied()
+            .unwrap_or(note.key);
+        let release = releases
+            .release(source, release, note.on)
+            .unwrap_or(release);
         // Behind the end of an older note of the key at the same frame, or that would end it.
         let older = ends.get(&(note.channel, note.key, note.start));
         let older = older.into_iter().flatten().filter(|o| o.0 < note.on);
