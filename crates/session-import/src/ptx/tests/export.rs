@@ -289,8 +289,7 @@ fn a_session_becomes_a_new_ptx_session() {
     let tracks = &opened.session.tracks;
     assert_eq!(tracks.len(), 2);
     assert_ne!(tracks[0].origin.unwrap(), tracks[1].origin.unwrap());
-    for i in 0..2 {
-        let row = &tracks[i];
+    for (i, row) in tracks.iter().enumerate() {
         let source = &mono.tracks[i];
         assert_eq!(row.name, "Voice");
         assert_eq!(row.mute, source.mute);
@@ -320,6 +319,39 @@ fn a_session_becomes_a_new_ptx_session() {
     }
     assert!(mono == before);
     assert!(fs::read(&file).unwrap() == bytes);
+    let mut input = mono.clone();
+    input.tracks[0].input = Some(brotools_engine::Input {
+        first: 0,
+        stereo: false,
+    });
+    let mut widths = mono.clone();
+    widths.tracks[1] = now.tracks[1].clone();
+    widths.tracks[1].name = "Voice".into();
+    let mut bus = mono.clone();
+    bus.tracks.push(Track::auxiliary("Voice".into()));
+    bus.tracks[0].routing.output = Some("Voice".into());
+    for (name, mixed) in [("Input", input), ("Widths", widths), ("Bus", bus)] {
+        let folder = dir.path().join(name);
+        let staged =
+            as_built(|| export(&mixed, (&project, &MediaPool::default()), &folder)).unwrap();
+        assert!(
+            staged
+                .missing
+                .iter()
+                .any(|(_, lost)| lost.iter().any(|line| line.contains("Voice 2"))),
+            "{name} {:?}",
+            staged.missing
+        );
+        let saved = open(&staged.finish().unwrap(), &Choices::default())
+            .unwrap()
+            .session;
+        assert_ne!(saved.tracks[0].name, saved.tracks[1].name);
+        if name == "Bus" {
+            assert_eq!(saved.tracks[0].routing.output.as_deref(), Some("Voice"));
+            assert!(saved.tracks[2].routing.auxiliary);
+            assert_eq!(saved.tracks[2].name, "Voice");
+        }
+    }
     // The main hardware path in the synthetic blank is called Main.
     for row in &mut mono.tracks {
         row.name = "Main".into();
@@ -1437,6 +1469,25 @@ fn instrument_tracks_go_along_in_an_export() {
     now.tracks.insert(0, keys);
     now.tracks.push(Track::auxiliary("Hall".into()));
     now.bind_media(&project).unwrap();
+    // A name-addressed Instrument stays unique beside audio tracks.
+    let mut shared = now.clone();
+    shared.tracks[1].name = "Keys".into();
+    let target = dir.path().join("Shared Instrument");
+    let made = as_built(|| export(&shared, (&project, &MediaPool::default()), &target)).unwrap();
+    assert!(
+        made.missing
+            .iter()
+            .any(|(_, lost)| lost.iter().any(|line| line.contains("Keys 2"))),
+        "{:?}",
+        made.missing
+    );
+    let saved = open(&made.finish().unwrap(), &Choices::default())
+        .unwrap()
+        .session;
+    assert_eq!(saved.tracks[0].name, "Keys");
+    assert!(saved.tracks[0].midi.is_some());
+    assert_eq!(saved.tracks[1].name, "Keys 2");
+    assert!(saved.tracks[1].midi.is_none());
     // Existing separate clips and one safely divided phrase must reopen
     // identically. A held pedal or crossing note prevents separation.
     for (label, split, held, rings) in [
