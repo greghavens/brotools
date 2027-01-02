@@ -583,6 +583,13 @@ fn moving_trim_respects_live_changes_on_either_player() {
         Arc::make_mut(changed.moves.get_mut("gain").unwrap())[0].gain = 0.75;
         let other = Rack::build(&[changed], 48000, &mut 0, 1536).0;
         assert!(!b.same_trim_gain(&other.slots[0].live, 0, 1536));
+        let mut matched = build();
+        matched.slots[0].want[2] = 1.;
+        assert_ne!(matched.slots[0].current[0], old.slots[0].current[0]);
+        matched.resume_trim(&old, 0);
+        assert_eq!(matched.slots[0].current[0], -12.);
+        assert_eq!(matched.slots[0].clock, 19);
+        assert_eq!(matched.slots[0].want[2], 1.);
         for bypass in [true, false] {
             let mut manual = trim.clone();
             manual.bypass = bypass;
