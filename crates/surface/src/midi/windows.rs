@@ -3,7 +3,7 @@
 use super::lock;
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use windows::{
@@ -13,15 +13,17 @@ use windows::{
     Foundation::TypedEventHandler,
 };
 
-struct Monitor {
-    watcher: DeviceWatcher,
-    removed: Arc<Mutex<BTreeSet<String>>>,
+struct Changes {
+    listed: BTreeSet<String>,
+    removed: BTreeSet<String>,
 }
+static CHANGES: Mutex<Changes> = Mutex::new(Changes {
+    listed: BTreeSet::new(),
+    removed: BTreeSet::new(),
+});
 
-fn listen() -> windows::core::Result<Monitor> {
+fn listen() -> windows::core::Result<DeviceWatcher> {
     let watcher = DeviceInformation::CreateWatcher()?;
-    let removed = Arc::new(Mutex::new(BTreeSet::new()));
-    let pending = removed.clone();
     watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(
         |_, _| Ok(()),
     ))?;
@@ -30,32 +32,39 @@ fn listen() -> windows::core::Result<Monitor> {
     )?;
     watcher.Removed(
         &TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, update| {
-            let id = update.ok()?.Id()?.to_string_lossy();
-            let mut gone = lock(&pending);
-            if !id.is_empty() && gone.len() < 4096 {
-                gone.insert(id.to_ascii_lowercase());
+            let id = update.ok()?.Id()?.to_string_lossy().to_ascii_lowercase();
+            let mut changes = lock(&CHANGES);
+            if changes.listed.contains(&id) {
+                changes.removed.insert(id);
             }
             Ok(())
         }),
     )?;
     watcher.Start()?;
-    Ok(Monitor { watcher, removed })
+    Ok(watcher)
 }
 
-pub(super) fn departures() -> BTreeSet<String> {
-    static MONITOR: Mutex<(Option<Monitor>, Option<Instant>)> = Mutex::new((None, None));
+pub(super) fn departures(ports: &[super::Listed]) -> BTreeSet<String> {
+    static MONITOR: Mutex<(Option<DeviceWatcher>, Option<Instant>)> = Mutex::new((None, None));
     let mut state = lock(&MONITOR);
     let (monitor, attempt) = &mut *state;
-    let mut gone = BTreeSet::new();
+    let gone = {
+        let mut changes = lock(&CHANGES);
+        changes.listed = ports
+            .iter()
+            .filter(|p| !p.1.is_empty())
+            .map(|p| p.1.to_ascii_lowercase())
+            .collect();
+        std::mem::take(&mut changes.removed)
+    };
     if let Some(m) = monitor {
-        gone = std::mem::take(&mut *lock(&m.removed));
         if matches!(
-            m.watcher.Status(),
+            m.Status(),
             Ok(DeviceWatcherStatus::Started | DeviceWatcherStatus::EnumerationCompleted)
         ) {
             return gone;
         }
-        let _ = m.watcher.Stop();
+        let _ = m.Stop();
         *monitor = None;
     }
     if attempt.is_none_or(|when| when.elapsed() >= Duration::from_secs(30)) {
