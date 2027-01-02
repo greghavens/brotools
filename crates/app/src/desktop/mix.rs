@@ -1085,45 +1085,66 @@ fn saturation_master(
     doc: &Session,
     meters: &Meters,
 ) -> Option<brotools_engine::saturation::Master> {
-    use brotools_engine::saturation::Master;
     let current = doc.grouping.saturation;
     // Keep a slider drag local until release, then issue one undoable edit.
     let id = ui.id().with((
         "saturation drag",
         doc.tracks.first().and_then(|t| t.props.mark.id()),
     ));
-    let draft = ui.ctx().data_mut(|d| d.remove_temp::<(Master, Master)>(id));
-    let mut master = draft
-        .filter(|(old, _)| *old == current)
-        .map_or(current, |(_, m)| m);
-    let mut dragging = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut master.enabled,"Mixer Saturation");
-        if ui.add(egui::Button::new("Bypass").selected(master.bypass)).clicked() {master.bypass ^= true;}
-        let drive = ui.add(egui::Slider::new(&mut master.drive,-100..=100).text("Drive"))
-            .on_hover_text("Left adds odd harmonics. Right also adds even harmonics. Center is dry.");
-        let tone = ui.add(egui::Slider::new(&mut master.tone,-100..=100).text("Tone"))
-            .on_hover_text("Dark to bright");
-        dragging = drive.dragged() || tone.dragged();
-        let mut sum = 0.;
-        let mut tracks = 0usize;
-        let chosen = doc.chosen();
-        for (i,t) in doc.tracks.iter().enumerate() {
-            if t.kind()==Kind::Audio && !doc.is_aside(i) && doc.is_active(i) && t.frozen.is_none() && chosen[i] {
-                tracks += 1;
-                sum += meters.strips.get(i).map_or(0., |m| m.saturation);
-            }
+    // Only carry the slider being dragged. Bypass and enable always come
+    // from the latest document, even if changed with the keyboard.
+    let draft = ui.ctx().data_mut(|d| d.remove_temp::<(bool, i8)>(id));
+    let mut master = current;
+    if let Some((drive, value)) = draft {
+        if drive {
+            master.drive = value;
+        } else {
+            master.tone = value;
         }
-        let mean = sum / tracks.max(1) as f32;
-        ui.add(egui::ProgressBar::new(mean.sqrt()).desired_width(105.).text(format!("Mean {:.2}%",100.*mean)))
-            .on_hover_text("Average absolute sample change across active audio tracks, as a percentage of full scale");
-    });
-    if dragging {
-        ui.ctx().data_mut(|d| d.insert_temp(id, (current, master)));
-        None
-    } else {
-        (master != current).then_some(master)
     }
+    let mut dragging = None;
+    let chosen = doc.chosen();
+    let mut sum = 0.;
+    let mut tracks = 0usize;
+    for (i, t) in doc.tracks.iter().enumerate() {
+        if t.kind() == Kind::Audio && doc.is_active(i) && t.frozen.is_none() && chosen[i] {
+            tracks += 1;
+            sum += meters.strips.get(i).map_or(0., |m| m.saturation);
+        }
+    }
+    let mean = sum / tracks.max(1) as f32;
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut master.enabled, "Mixer Saturation");
+        let bypass = egui::Button::new("Bypass").selected(master.bypass);
+        if ui.add(bypass).clicked() {
+            master.bypass ^= true;
+        }
+        let help = "Left adds odd harmonics. Right also adds even harmonics. Center is dry.";
+        let drive = ui
+            .add(egui::Slider::new(&mut master.drive, -100..=100).text("Drive"))
+            .on_hover_text(help);
+        let tone = ui
+            .add(egui::Slider::new(&mut master.tone, -100..=100).text("Tone"))
+            .on_hover_text("Dark to bright");
+        if drive.dragged() {
+            dragging = Some((true, master.drive));
+            master.drive = current.drive;
+        } else if tone.dragged() {
+            dragging = Some((false, master.tone));
+            master.tone = current.tone;
+        }
+        let label = format!("Mean {:.2}%", 100. * mean);
+        ui.add(
+            egui::ProgressBar::new(mean.sqrt())
+                .desired_width(105.)
+                .text(label),
+        )
+        .on_hover_text("Mean sample change across active audio tracks, in % of full scale");
+    });
+    if let Some(drag) = dragging {
+        ui.ctx().data_mut(|d| d.insert_temp(id, drag));
+    }
+    (master != current).then_some(master)
 }
 fn saturation_strip(
     ui: &mut egui::Ui,
