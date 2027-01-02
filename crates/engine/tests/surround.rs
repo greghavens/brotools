@@ -148,6 +148,37 @@ fn stereo_rotation_moves_both_sides_in_speaker_and_object_renders() -> Result<()
         z: 0.5,
     };
     assert_eq!(own.side(center, 1.), Position { x: 1., ..center });
+    assert_eq!(serde_json::to_string(&own)?, json);
+    for field in ["spread", "depth_scale", "height_scale", "offsets"] {
+        assert!(!json.contains(field));
+    }
+    let mut pair = own.clone();
+    pair.width = 0.5;
+    pair.depth_scale = 0.25;
+    pair.height_scale = 0.25;
+    pair.spread = 0.5;
+    pair.offsets[0] = [0.5, 0.5, 1.];
+    let left = Position {
+        x: 0.125,
+        y: 0.0625,
+        z: 0.5625,
+    };
+    assert_eq!(pair.side(center, -1.), left);
+    assert_eq!(pair.side(center, 1.), Position { x: 0.25, ..center });
+    assert_eq!(pair.side(center, 0.), center);
+    pair.keep(Axis::RightZ, 0, 0.5);
+    pair.keep(Axis::RightZ, 24000, 0.);
+    assert_eq!(pair.now(12000).side(center, 1.).z, 0.46875);
+    assert_eq!(pair.now(12000).side(center, -1.), left);
+    pair.keep(Axis::Spread, 0, 0.5);
+    pair.keep(Axis::Spread, 24000, 0.);
+    for side in [-1., 1.] {
+        assert_eq!(pair.now(24000).side(center, side), center);
+    }
+    assert_eq!(
+        serde_json::from_str::<Surround>(&serde_json::to_string(&pair)?)?,
+        pair
+    );
     own.yaw = 90.;
     assert_eq!(own.side(center, -1.).y, 1.);
     assert_eq!(own.side(center, 1.).y, -1.);
@@ -191,6 +222,14 @@ fn stereo_rotation_moves_both_sides_in_speaker_and_object_renders() -> Result<()
     }];
     doc.tracks[0].props.surround = Some(Box::new(own));
     doc.tracks[0].routing.output = Some("Room".into());
+    let legacy = dir.path().join("Plain.brotools");
+    doc.save_new(&legacy)?;
+    assert_eq!(Session::load(&legacy)?, doc);
+    let mut shaped = doc.clone();
+    shaped.tracks[0].props.surround = Some(Box::new(pair));
+    let saved = dir.path().join("Shape.brotools");
+    shaped.save_new(&saved)?;
+    assert_eq!(Session::load(&saved)?, shaped);
     let mut pool = MediaPool::default();
     let (reserved, watch) = (Reserved::default(), Watch::default());
     let mut options = Mixdown {

@@ -183,7 +183,8 @@ impl Home {
                     least: match axis {
                         Axis::Yaw | Axis::Roll => -180.,
                         Axis::Front | Axis::Depth => -1.,
-                        Axis::Height | Axis::Center | Axis::Lfe | Axis::Width | Axis::Object => 0.,
+                        _ if axis.channel_offset() => -1.,
+                        _ => 0.,
                     },
                     most: if matches!(axis, Axis::Yaw | Axis::Roll) {
                         180.

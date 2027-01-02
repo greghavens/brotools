@@ -247,9 +247,18 @@ pub enum Axis {
     Object,
     Yaw,
     Roll,
+    Spread,
+    DepthScale,
+    HeightScale,
+    LeftX,
+    LeftY,
+    LeftZ,
+    RightX,
+    RightY,
+    RightZ,
 }
 impl Axis {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 18] = [
         Self::Front,
         Self::Depth,
         Self::Height,
@@ -259,7 +268,38 @@ impl Axis {
         Self::Object,
         Self::Yaw,
         Self::Roll,
+        Self::Spread,
+        Self::DepthScale,
+        Self::HeightScale,
+        Self::LeftX,
+        Self::LeftY,
+        Self::LeftZ,
+        Self::RightX,
+        Self::RightY,
+        Self::RightZ,
     ];
+    pub fn stereo_only(self) -> bool {
+        matches!(
+            self,
+            Self::Yaw
+                | Self::Roll
+                | Self::Spread
+                | Self::DepthScale
+                | Self::HeightScale
+                | Self::LeftX
+                | Self::LeftY
+                | Self::LeftZ
+                | Self::RightX
+                | Self::RightY
+                | Self::RightZ
+        )
+    }
+    pub fn channel_offset(self) -> bool {
+        matches!(
+            self,
+            Axis::LeftX | Axis::LeftY | Axis::LeftZ | Axis::RightX | Axis::RightY | Axis::RightZ
+        )
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Front => "pan front",
@@ -271,6 +311,15 @@ impl Axis {
             Self::Object => "Object/Bus",
             Self::Yaw => "pan yaw",
             Self::Roll => "pan roll",
+            Self::Spread => "pan spread",
+            Self::DepthScale => "pan depth scale",
+            Self::HeightScale => "pan height scale",
+            Self::LeftX => "pan left X",
+            Self::LeftY => "pan left Y",
+            Self::LeftZ => "pan left Z",
+            Self::RightX => "pan right X",
+            Self::RightY => "pan right Y",
+            Self::RightZ => "pan right Z",
         }
     }
 }
@@ -288,6 +337,16 @@ pub struct Surround {
     /// Degrees of tilt of the stereo pair, positive for right side up.
     #[serde(default, skip_serializing_if = "neutral")]
     pub roll: f32,
+    /// Scale all local distances together, then rotate the pair.
+    #[serde(default = "full", skip_serializing_if = "is_full")]
+    pub spread: f32,
+    #[serde(default = "full", skip_serializing_if = "is_full")]
+    pub depth_scale: f32,
+    #[serde(default = "full", skip_serializing_if = "is_full")]
+    pub height_scale: f32,
+    /// Left and right offsets from the anchor, in half-room units.
+    #[serde(default = "offsets", skip_serializing_if = "straight")]
+    pub offsets: [[f32; 3]; 2],
     /// How much of the center speaker is used, 0 to 1.
     pub center: f32,
     /// How much goes to the LFE, 0 to 1.
@@ -307,6 +366,18 @@ pub struct Surround {
     #[serde(skip)]
     pub bare: bool,
 }
+fn full() -> f32 {
+    1.
+}
+fn is_full(value: &f32) -> bool {
+    *value == full()
+}
+fn offsets() -> [[f32; 3]; 2] {
+    [[-1., 0., 0.], [1., 0., 0.]]
+}
+fn straight(value: &[[f32; 3]; 2]) -> bool {
+    *value == offsets()
+}
 fn neutral(value: &f32) -> bool {
     *value == 0.
 }
@@ -321,6 +392,10 @@ impl Default for Surround {
             width: 1.,
             yaw: 0.,
             roll: 0.,
+            spread: full(),
+            depth_scale: full(),
+            height_scale: full(),
+            offsets: offsets(),
             center: 1.,
             lfe: 0.,
             object: false,
@@ -335,7 +410,17 @@ impl Surround {
     pub(super) fn valid(&self) -> bool {
         let unit = |x: f32| (0.0..=1.0).contains(&x);
         let place = |p: &Position| p.x.abs() <= 1. && p.y.abs() <= 1. && unit(p.z);
-        [self.width, self.center, self.lfe].into_iter().all(unit)
+        [
+            self.width,
+            self.center,
+            self.lfe,
+            self.spread,
+            self.depth_scale,
+            self.height_scale,
+        ]
+        .into_iter()
+        .all(unit)
+            && self.offsets.iter().flatten().all(|v| v.abs() <= 1.)
             && [self.yaw, self.roll]
                 .iter()
                 .all(|angle| angle.abs() <= 180.)
@@ -378,6 +463,15 @@ impl Surround {
             Axis::Object => f32::from(u8::from(self.object)),
             Axis::Yaw => (self.yaw + 180.) / 360.,
             Axis::Roll => (self.roll + 180.) / 360.,
+            Axis::Spread => self.spread,
+            Axis::DepthScale => self.depth_scale,
+            Axis::HeightScale => self.height_scale,
+            Axis::LeftX => (self.offsets[0][0] + 1.) * 0.5,
+            Axis::LeftY => (self.offsets[0][1] + 1.) * 0.5,
+            Axis::LeftZ => (self.offsets[0][2] + 1.) * 0.5,
+            Axis::RightX => (self.offsets[1][0] + 1.) * 0.5,
+            Axis::RightY => (self.offsets[1][1] + 1.) * 0.5,
+            Axis::RightZ => (self.offsets[1][2] + 1.) * 0.5,
         }
     }
     pub fn set_spot(&mut self, axis: Axis, spot: f32) {
@@ -392,6 +486,15 @@ impl Surround {
             Axis::Object => self.object = spot >= 0.5,
             Axis::Yaw => self.yaw = spot * 360. - 180.,
             Axis::Roll => self.roll = spot * 360. - 180.,
+            Axis::Spread => self.spread = spot,
+            Axis::DepthScale => self.depth_scale = spot,
+            Axis::HeightScale => self.height_scale = spot,
+            Axis::LeftX => self.offsets[0][0] = 2. * spot - 1.,
+            Axis::LeftY => self.offsets[0][1] = 2. * spot - 1.,
+            Axis::LeftZ => self.offsets[0][2] = 2. * spot - 1.,
+            Axis::RightX => self.offsets[1][0] = 2. * spot - 1.,
+            Axis::RightY => self.offsets[1][1] = 2. * spot - 1.,
+            Axis::RightZ => self.offsets[1][2] = 2. * spot - 1.,
         }
     }
     /// The points of one control.
@@ -460,6 +563,12 @@ impl Surround {
     pub(super) fn settle(&mut self, frame: u64) {
         let own = self.now(frame);
         self.object = own.object;
+        (
+            self.spread,
+            self.depth_scale,
+            self.height_scale,
+            self.offsets,
+        ) = (own.spread, own.depth_scale, own.height_scale, own.offsets);
         (self.yaw, self.roll) = (own.yaw, own.roll);
         (self.at, self.center, self.lfe, self.width) = (own.at, own.center, own.lfe, own.width);
     }
@@ -543,14 +652,24 @@ impl Surround {
     }
     /// The left side, the right one, or both in one, which stand beside its place.
     pub fn side(&self, at: Position, side: f32) -> Position {
-        let edge = side * self.width;
+        if side == 0. {
+            return at;
+        }
+        let [x, y, z] = self.offsets[usize::from(side > 0.)];
+        let radius = side.abs() * self.spread;
+        let (x, y, z) = (
+            x * radius * self.width,
+            y * radius * self.depth_scale,
+            z * radius * self.height_scale,
+        );
         let (sin, cos) = self.yaw.to_radians().sin_cos();
         let (tilt, flat) = self.roll.to_radians().sin_cos();
+        let edge = x * flat - z * tilt;
         // The full height occupies one unit, the room width two.
         Position {
-            x: (at.x + edge * flat * cos).clamp(-1., 1.),
-            y: (at.y - edge * flat * sin).clamp(-1., 1.),
-            z: (at.z + edge * tilt * 0.5).clamp(0., 1.),
+            x: (at.x + edge * cos + y * sin).clamp(-1., 1.),
+            y: (at.y - edge * sin + y * cos).clamp(-1., 1.),
+            z: (at.z + (x * tilt + z * flat) * 0.5).clamp(0., 1.),
         }
     }
     /// The frames at which its level is told anew. The way between two places is curved in
