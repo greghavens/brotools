@@ -11,11 +11,33 @@ use window::plate;
 mod tuner;
 
 /// Keep the original client identities across construction of the next player.
-pub(super) struct HostedAppend {
+pub(super) struct HostedEdit {
     effects: Vec<RetainedEffect>,
     delay: usize,
 }
-impl HostedAppend {
+impl HostedEdit {
+    // The longer path can hide latency added to or removed from the
+    // shorter one. Check both ends of the edit independently.
+    fn suffix(inserts: &[Insert], name: &str, rate: u32) -> bool {
+        match inserts {
+            [] => true,
+            [effect] => {
+                effect.role() == Some(brotools_engine::plugins::Role::Audio)
+                    && !effect.bypass
+                    && effect.moves.is_empty()
+                    && effect.key.is_none()
+                    && effect.foreign.is_none()
+                    && effect.hardware.is_none()
+                    && effect.outside.is_none()
+                    && effect.original_state.is_none()
+                    && effect.compatibility.is_none()
+                    && effect.impulse.is_none()
+                    && effect.sequence.is_none()
+                    && brotools_engine::insert_latency(inserts, name, rate).ok() == Some(0)
+            }
+            _ => false,
+        }
+    }
     fn retain(&mut self, plugs: &brotools_hosting::Plugs, kept: &[Insert]) -> Option<()> {
         use brotools_engine::plugins::Host;
         let mut delay = 0usize;
@@ -735,10 +757,9 @@ impl Studio {
                     }
             })
     }
-    /// One built-in effect can join one of at most two direct hosted chains.
+    /// Edit a single built-in effect at the end of a direct hosted chain.
     /// Retain every hosted client, including those on the unedited path.
-    pub(super) fn hosted_append(&self, next: &Session) -> Option<HostedAppend> {
-        use brotools_engine::plugins::Role;
+    pub(super) fn hosted_edit(&self, next: &Session) -> Option<HostedEdit> {
         let before = self.doc.as_ref()?;
         let play = self.playback.as_ref()?;
         if self.retiring.is_some()
@@ -754,12 +775,12 @@ impl Studio {
             return None;
         }
         let plugs = self.hosts.plugs()?;
-        let mut chain = HostedAppend {
+        let mut chain = HostedEdit {
             effects: Vec::new(),
             delay: 0,
         };
         let mut paths = 0;
-        let mut appended = false;
+        let mut changed = false;
         for (n, (t, after)) in before.tracks.iter().zip(&next.tracks).enumerate() {
             if self.arm.ready(n) || !t.props.outlets.is_empty() || !after.props.outlets.is_empty() {
                 return None;
@@ -782,32 +803,27 @@ impl Studio {
             {
                 return None;
             }
-            if t.inserts != after.inserts {
-                let (added, kept) = after.inserts.split_last()?;
-                // The longer path can hide extra delay on the shorter one.
-                if appended
-                    || kept != t.inserts
-                    || kept.len() >= MAX_INSERTS
-                    || added.role() != Some(Role::Audio)
-                    || added.key.is_some()
-                    || added.foreign.is_some()
-                    || added.hardware.is_some()
-                    || added.outside.is_some()
-                    || brotools_engine::insert_latency(
-                        std::slice::from_ref(added),
-                        &t.name,
-                        before.sample_rate,
-                    )
-                    .ok()?
-                        != 0
+            let kept = if t.inserts == after.inserts {
+                t.inserts.as_slice()
+            } else {
+                let count = t.inserts.iter().take_while(|i| i.foreign.is_some()).count();
+                let (prefix, old) = t.inserts.split_at(count);
+                let (current, new) = after.inserts.split_at_checked(count)?;
+                if changed
+                    || prefix.is_empty()
+                    || prefix != current
+                    || after.inserts.len() > MAX_INSERTS
+                    || !HostedEdit::suffix(old, &t.name, before.sample_rate)
+                    || !HostedEdit::suffix(new, &t.name, before.sample_rate)
                 {
                     return None;
                 }
-                appended = true;
-            }
-            chain.retain(plugs, &t.inserts)?;
+                changed = true;
+                prefix
+            };
+            chain.retain(plugs, kept)?;
         }
-        appended.then_some(chain)
+        changed.then_some(chain)
     }
     pub(super) fn timeline_instrument(&self, doc: &Session, track: usize) -> bool {
         self.direct_playback(doc, track) && self.inputs.thru_off && doc.tracks[track].midi.is_some()
