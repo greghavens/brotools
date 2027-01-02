@@ -311,7 +311,9 @@
 <p>Keeps peaks at or below the <strong>Ceiling</strong>, also those that arise between two samples. Lowering the <strong>Threshold</strong> makes everything louder by as much and limits what no longer fits. <strong>Character</strong> rounds off what comes near the ceiling. With <strong>Automatic release</strong>, short peaks let go quickly and long ones slowly, and the <strong>Release</strong> knob does nothing. <strong>Mix</strong> below 100% lets peaks of the dry sound through.</p>
 <p><strong>Latency:</strong> 78 samples at 48 kHz, or 1.6 ms.</p>
 <p><strong>Try it:</strong> At the end of a mix, set the <strong>Ceiling</strong> to −1 dB, turn on <strong>Automatic release</strong> and lower the <strong>Threshold</strong> until the meter shows 2 to 3 dB in the loudest parts.</p>
-<p>In imported PTX sessions, this plug-in substitutes for Pro Limiter and Maxim.</p>
+<p><strong>Link levels</strong> moves Threshold and Ceiling together by the same number of decibels when you turn either control. Movement stops when either reaches its limit. Stored automation stays independent.</p>
+<p>Enable <strong>Dither</strong> only at the final output when reducing bit depth. Resolution sets the sample grid. Noise shaping changes the distribution of rounding noise. Both require Dither. Leave any other output dither off. At full wet mix with Listen off, dithered samples stay at or below Ceiling.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Pro Limiter and Maxim. Check link and dither settings manually.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Threshold</th><td>−30 to 0 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Ceiling</th><td>−30 to 0 dB</td><td>0 dB</td></tr>
@@ -320,6 +322,10 @@
 <tr><th scope="row">Automatic release</th><td>Off, On</td><td>Off</td></tr>
 <tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
 <tr><th scope="row">Listen to the reduction</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Link levels</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Dither</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Noise shaping</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Resolution</th><td>16, 18, 20 or 24 bits</td><td>16 bits</td></tr>
 </tbody></table>
 </section>
 <section class="plug">

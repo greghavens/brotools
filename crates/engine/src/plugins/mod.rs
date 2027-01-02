@@ -254,6 +254,18 @@ impl Insert {
     /// Sets a control by hand.
     pub fn turn(&mut self, p: &Param, value: f32) {
         let p = self.linked_control(p);
+        if self.plugin == "limiter"
+            && matches!(p.id, "threshold" | "ceiling")
+            && self.params.get("link").is_some_and(|v| *v > 0.5)
+            && let Some(s) = self.spec()
+        {
+            let peer = &s.params[usize::from(p.id == "threshold")];
+            let (own, other) = (self.value(p), self.value(peer));
+            let change = (p.tidy(value) - own).clamp(peer.min - other, peer.max - other);
+            self.set(peer, other + change);
+            self.set(p, own + change);
+            return;
+        }
         self.set(p, value);
         if let Some(mark) = self.mark(p.id) {
             self.params.insert(mark.into(), 1.);
