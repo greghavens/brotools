@@ -2620,7 +2620,6 @@ fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result
             sum.inserts.push(with("trim", &[("gain", -4.)]));
             b.doc.tracks.push(sum);
         }
-        let existing = b.doc.tracks.len();
         let options = plain([3]);
         assert_eq!(b.doc.split_commit_count(&options), None);
         assert_eq!(b.doc.bus_input_commit(&options), Some((vec![0, 1, 2], 2)));
@@ -2664,15 +2663,16 @@ fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result
         assert!(commit(&mut b, &stop).unwrap_err().is::<Cancelled>());
         assert_eq!(b.doc, before);
         let made = commit(&mut b, &Watch::default())?;
-        assert_eq!(made.tracks, BTreeSet::from([existing, existing + 1]));
-        assert_eq!(b.doc.tracks[3..existing], before.tracks[3..]);
+        assert_eq!(made.tracks, BTreeSet::from([4, 5]));
+        assert_eq!(b.doc.tracks[3], bus);
+        assert_eq!(b.doc.tracks[6..], before.tracks[4..]);
         assert_eq!(b.doc.tracks[1].props.inactive, main);
         if main {
             assert_eq!(b.doc.tracks[1].routing, before.tracks[1].routing);
         } else {
             assert!(b.doc.tracks[1].routing.sends.is_empty());
         }
-        for (t, offset) in b.doc.tracks[existing..].iter().zip([-135, 120]) {
+        for (t, offset) in b.doc.tracks[4..6].iter().zip([-135, 120]) {
             assert_eq!(t.props.delay.offset, offset);
             assert_eq!(t.routing.output.as_deref(), Some("Bus"));
             assert!(t.inserts.is_empty());
