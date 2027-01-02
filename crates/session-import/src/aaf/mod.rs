@@ -34,6 +34,18 @@ struct Mob {
     indices: BTreeMap<u32, usize>,
 }
 impl Mob {
+    // AAF Edit Protocol 6.3–6.5. Only explicit usage codes distinguish
+    // nested timelines from competing compositions.
+    fn usage(&self) -> Result<Option<u8>> {
+        if !self.info.has(0x4408) {
+            return Ok(None);
+        }
+        Ok(match self.info.field(0x4408)? {
+            [2, 1, 1, 13, 1, 1, 0, code, 6, 14, 43, 52, 4, 1, 1, 1] => Some(*code),
+            _ => None,
+        })
+    }
+
     fn read(file: &mut Container, info: Object) -> Result<Self> {
         let mut slots = vec![];
         let mut indices = BTreeMap::new();
@@ -124,6 +136,7 @@ fn units(position: u64, from: u32, to: u32) -> Result<u64> {
 
 #[derive(Default)]
 struct Catalog {
+    nested: BTreeSet<Id>,
     mobs: BTreeMap<Id, Mob>,
     streams: BTreeMap<Id, PathBuf>,
 }
@@ -132,7 +145,7 @@ impl Catalog {
         let root = Object::read(file, PathBuf::from("/"))?;
         let content = root.child(file, 2)?.child(file, 0x3b03)?;
         let mut data = Self::default();
-        let mut composition = None;
+        let mut compositions = vec![];
         for path in content.children(file, 0x1901)? {
             let info = Object::read(file, path)?;
             let id = info.id(0x4401)?;
@@ -150,8 +163,8 @@ impl Catalog {
                         name
                     };
                     warnings.push(format!("Omitted non-audio composition {label}"));
-                } else if composition.replace(id).is_some() {
-                    return Err("multiple AAF audio compositions, export one audio timeline".into());
+                } else {
+                    compositions.push(id);
                 }
             }
             if data.mobs.insert(id, mob).is_some() {
@@ -170,18 +183,43 @@ impl Catalog {
                 }
             }
         }
-        let composition = data
-            .mobs
-            .remove(&composition.ok_or("missing AAF audio composition")?)
-            .ok_or("unknown composition")?;
+        let primary = match compositions.as_slice() {
+            [] => return Err("missing AAF audio composition".into()),
+            [id] => *id,
+            _ => {
+                let mut primary = None;
+                for id in compositions {
+                    match data.mobs[&id].usage()? {
+                        Some(7) if primary.is_none() => primary = Some(id),
+                        Some(5 | 8) => {
+                            data.nested.insert(id);
+                        }
+                        _ => {
+                            return Err(
+                                "multiple AAF audio compositions, export one audio timeline".into(),
+                            );
+                        }
+                    }
+                }
+                primary.ok_or("multiple AAF audio compositions without a top-level timeline")?
+            }
+        };
+        let composition = data.mobs.remove(&primary).ok_or("unknown composition")?;
         Ok((data, composition))
     }
 
     // Master edits address the intermediate slot. File essence starts at zero,
     // regardless of the physical tape history further up the source chain.
-    fn resolve(&self, clip: &Object, mut hz: u32, mut frames: u64) -> Result<Source<'_>> {
+    fn resolve(
+        &self,
+        clip: &Object,
+        mut hz: u32,
+        mut frames: u64,
+        used: &mut BTreeSet<Id>,
+    ) -> Result<Source<'_>> {
         let mut channels = Channels::Whole;
         let mut reference = clip;
+        let mut allow_nested = true;
         let mut offset = 0u64;
         // A master can refer to a different slot of the same mob. Bound the
         // work per edit even for long acyclic chains shared by many edits.
@@ -243,7 +281,21 @@ impl Catalog {
                         channels,
                     });
                 }
-                0x36 => reference = &slot.segment,
+                0x35 if allow_nested && self.nested.contains(&id) => {
+                    if slot.segment.kind != 0x11 {
+                        return Err(
+                            "nested AAF timelines require one source clip per referenced slot"
+                                .into(),
+                        );
+                    }
+                    used.insert(id);
+                    allow_nested = mob.usage()? == Some(8);
+                    reference = &slot.segment;
+                }
+                0x36 => {
+                    allow_nested = false;
+                    reference = &slot.segment;
+                }
                 _ => return Err("unsupported nested AAF reference".into()),
             }
         }
@@ -267,6 +319,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
         origins: BTreeMap::new(),
     };
     let mut resolved = BTreeMap::new();
+    let mut used = BTreeSet::new();
     let mut tracks = vec![];
     let mut rate = None;
     // Leading tracks may contain only fillers and tell us no media rate.
@@ -326,7 +379,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                     frames,
                     rate: media_rate,
                     channels,
-                } = catalog.resolve(&part, hz, frames)?;
+                } = catalog.resolve(&part, hz, frames, &mut used)?;
                 if *rate.get_or_insert(media_rate) != media_rate {
                     return Err(
                         "mixed AAF media sample rates require conversion before import".into(),
@@ -381,6 +434,13 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
         }
         ends.push((start, hz));
         tracks.push(track);
+    }
+    if used != catalog.nested {
+        return Err("multiple AAF audio compositions, disconnected timeline".into());
+    }
+    for id in used {
+        let name = catalog.mobs[&id].info.name(0x4402)?;
+        warnings.push(format!("Flattened referenced clips from nested composition {name}. Unreferenced material remains in Source.aaf."));
     }
     if resolved.is_empty() {
         return Err("no playable AAF audio events".into());
