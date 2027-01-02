@@ -597,7 +597,8 @@ impl Studio {
             return true;
         }
         let slot = match change {
-            Change::Remove(slot) | Change::Replace(slot, _) => *slot,
+            Change::Remove(slot) => *slot,
+            Change::Replace(slot, id) if spec(id).is_some() => *slot,
             _ => return false,
         };
         let Some(plugs) = self.hosts.plugs() else {
