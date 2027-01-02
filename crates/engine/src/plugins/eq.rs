@@ -3,6 +3,27 @@ use super::{
     filter::{Cut, Section, Shape, gain, narrow},
 };
 
+/// Match the track balance law, with no transfer between channels.
+pub struct Balance(Frame);
+impl Balance {
+    pub fn new() -> Self {
+        Self([1.; 2])
+    }
+}
+impl Process for Balance {
+    fn set(&mut self, p: &[f32]) {
+        self.0 = [1. - p[0].max(0.), 1. + p[0].min(0.)];
+    }
+    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        for [left, right] in audio {
+            *left *= self.0[0];
+            *right *= self.0[1];
+        }
+        0.
+    }
+    fn reset(&mut self) {}
+}
+
 pub struct Trim(f32);
 impl Trim {
     pub fn new() -> Self {
