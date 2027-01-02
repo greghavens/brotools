@@ -430,6 +430,8 @@ impl Studio {
                     }
                 }
                 if self.tape.mode==live::Mode::Destructive {
+                    ui.add_enabled(still,egui::Checkbox::new(&mut self.tape.retire_destructive,"Remove Redundant Take Files"))
+                        .on_hover_text("After a successful destructive take, remove its separate raw copy only if the entire recording is in the combined file.");
                     ui.add_enabled(still,egui::Checkbox::new(&mut self.tape.follow_destructive,"Update Other Clips of Recording"))
                         .on_hover_text("Use the combined recording for matching editable clips in this session, including the Clip List.");
                 }
