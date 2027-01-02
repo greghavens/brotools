@@ -216,8 +216,26 @@ impl Insert {
         }
         own
     }
+    /// The knob shown and edited on the face. Keep the saved values and
+    /// automation on the other side intact until it is unlinked.
+    pub fn linked_control<'a>(&self, p: &'a Param) -> &'a Param {
+        if self.plugin == "moddelay"
+            && self.params.get("link").is_some_and(|x| *x > 0.5)
+            && !matches!(p.id, "r_invert" | "r_gain")
+            && let Some(suffix) = p.id.strip_prefix("r_")
+            && let Some(s) = self.spec()
+            && let Some(left) = s
+                .params
+                .iter()
+                .find(|q| q.id.strip_prefix("l_") == Some(suffix))
+        {
+            return left;
+        }
+        p
+    }
     /// Sets a control by hand.
     pub fn turn(&mut self, p: &Param, value: f32) {
+        let p = self.linked_control(p);
         self.set(p, value);
         if let Some(mark) = self.mark(p.id) {
             self.params.insert(mark.into(), 1.);
