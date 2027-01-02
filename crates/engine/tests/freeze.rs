@@ -2583,7 +2583,12 @@ fn ordinary_commit_keeps_one_shared_delay_after_subgroups_cancel_only_part_of_it
 
 #[test]
 fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result<()> {
-    for (tapped, main) in [(false, true), (true, false), (true, true)] {
+    for (tapped, main, via_mix) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let mut b = Bench::new(48000, &[("A", 1), ("B", 2), ("C", 1)])?;
         for (i, t) in b.doc.tracks.iter_mut().enumerate() {
             t.clips[0].start = 2400 + i as u64 * 1800;
@@ -2605,7 +2610,17 @@ fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result
         bus.inserts
             .push(with("comp", &[("threshold", -26.), ("ratio", 5.)]));
         bus.gain_points = line(&[(0, 0.23), (19_300, 0.9), (21_750, 0.1)]);
+        if via_mix {
+            bus.routing.output = Some("Mix".into());
+        }
         b.doc.tracks.push(bus.clone());
+        if via_mix {
+            let mut sum = Track::auxiliary("Mix".into());
+            sum.props.delay.offset = -93;
+            sum.inserts.push(with("trim", &[("gain", -4.)]));
+            b.doc.tracks.push(sum);
+        }
+        let existing = b.doc.tracks.len();
         let options = plain([3]);
         assert_eq!(b.doc.split_commit_count(&options), None);
         assert_eq!(b.doc.bus_input_commit(&options), Some((vec![0, 1, 2], 2)));
@@ -2613,6 +2628,23 @@ fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result
         let seek = heard_after_seek(&b)?;
         let loops = heard_in_loop(&b)?;
         let before = b.doc.clone();
+        if via_mix {
+            assert_eq!(b.doc.freezable_bus_inputs(3), Some(vec![0, 1, 2]));
+            b.doc.freeze_bus_inputs(
+                &b.project,
+                &mut b.pool,
+                3,
+                &[0, 1, 2],
+                &Reserved::default(),
+                &Watch::default(),
+            )?;
+            assert_eq!(b.doc.tracks[3..], before.tracks[3..]);
+            alike(&live, &b.play(1.2)?);
+            alike(&seek, &heard_after_seek(&b)?);
+            alike(&loops, &heard_in_loop(&b)?);
+            b.doc.unfreeze_tracks(&BTreeSet::from([0, 1, 2]));
+            assert_eq!(b.doc, before);
+        }
         let commit = |b: &mut Bench, watch: &Watch| {
             b.doc.commit_bus_inputs(
                 &b.project,
@@ -2632,15 +2664,15 @@ fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result
         assert!(commit(&mut b, &stop).unwrap_err().is::<Cancelled>());
         assert_eq!(b.doc, before);
         let made = commit(&mut b, &Watch::default())?;
-        assert_eq!(made.tracks, BTreeSet::from([4, 5]));
-        assert_eq!(b.doc.tracks[3], bus);
+        assert_eq!(made.tracks, BTreeSet::from([existing, existing + 1]));
+        assert_eq!(b.doc.tracks[3..existing], before.tracks[3..]);
         assert_eq!(b.doc.tracks[1].props.inactive, main);
         if main {
             assert_eq!(b.doc.tracks[1].routing, before.tracks[1].routing);
         } else {
             assert!(b.doc.tracks[1].routing.sends.is_empty());
         }
-        for (t, offset) in b.doc.tracks[4..].iter().zip([-135, 120]) {
+        for (t, offset) in b.doc.tracks[existing..].iter().zip([-135, 120]) {
             assert_eq!(t.props.delay.offset, offset);
             assert_eq!(t.routing.output.as_deref(), Some("Bus"));
             assert!(t.inserts.is_empty());
