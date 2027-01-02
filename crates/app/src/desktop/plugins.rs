@@ -19,6 +19,7 @@ const ROW: f32 = 24.;
 /// plug-in takes.
 #[derive(Default)]
 pub(super) struct Racks {
+    pub guitar: bool,
     pub open: Vec<Rack>,
     target: Option<u64>,
     next: u64,
@@ -345,6 +346,7 @@ impl Racks {
     }
     /// Another session begins.
     pub fn clear(&mut self) {
+        self.guitar = false;
         self.open.clear();
         self.target = None;
         (self.gesture, self.audition) = (None, None);
@@ -850,6 +852,60 @@ impl Studio {
             rack.sound.refused = Some(format!("Not loaded: {e}"));
         }
     }
+    fn guitar_window(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
+        if !self.rack.guitar {
+            return None;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            self.rack.guitar = false;
+            return None;
+        };
+        let shell = window::Shell {
+            id: egui::Id::new("Guitar rack"),
+            title: "Guitar",
+            size: vec2(330., 352.),
+            least: vec2(280., 180.),
+        };
+        let selected = self.chosen();
+        let mut clicked = None;
+        let (open, key) = window::show(ctx, &shell, |ui| {
+            egui::Frame::NONE.inner_margin(10).show(ui,|ui|{
+                let Some(&track)=selected.first().filter(|_|selected.len()==1) else {
+                    ui.label("Select one track to see its amp, pedals and tuner.");
+                    return;
+                };
+                let t=&doc.tracks[track];
+                ui.heading(&t.name);
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui,|ui|{
+                    let mut count=0;
+                    for (slot,insert) in t.inserts.iter().enumerate(){
+                        if !matches!(insert.plugin.as_str(),"tuner"|"drive"|"amp"|"chorus"|"flanger"|"tapeecho") || insert.outside.is_some() || insert.foreign.is_some(){continue}
+                        count+=1;
+                        ui.horizontal(|ui|{
+                            ui.monospace(format!("{:02}",slot+1));
+                            let button=egui::Button::new(insert.title()).selected(self.rack_at(track,slot).is_some());
+                            if ui.add_enabled(free && !self.rack.asks() && !self.rack.holding(),button).clicked(){
+                                clicked=Some((track,slot));
+                            }
+                            if insert.bypass {ui.label("Bypassed");}
+                        });
+                    }
+                    if count==0 {
+                        ui.label("Add Bro Amp, Chromatic Tuner or a guitar pedal from the track’s insert menu.");
+                    } else {
+                        ui.separator();
+                        ui.label("Select a processor to open or close its controls. Store or recall settings in the Clip List.");
+                    }
+                });
+            });
+        });
+        self.rack.guitar = open;
+        if open && let Some((track, slot)) = clicked {
+            self.toggle_rack_at(track, slot);
+        }
+        key
+    }
     /// Every open plug-in window. Returns a key pressed in one of them.
     pub(super) fn plugin_windows(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
         let busy = std::mem::take(&mut self.rack.held)
@@ -860,8 +916,9 @@ impl Studio {
             self.rack.part(doc);
         }
         self.poll_hosted(ctx);
+        let guitar = self.guitar_window(ctx, free);
         let ids = self.rack.open.iter().map(|r| r.id).collect::<Vec<_>>();
-        let mut pressed = None;
+        let mut pressed = guitar;
         for id in ids {
             let mut open = self.rack.open.iter();
             let Some(mut rack) = open.find(|r| r.id == id).cloned() else {
@@ -2547,6 +2604,32 @@ mod tests {
         desk.click("Delete");
         assert!(!file.exists());
         assert_eq!(desk.insert().params, mine);
+        Ok(())
+    }
+    #[test]
+    fn guitar_window_follows_the_selected_track_and_opens_real_slots() -> Result<()> {
+        let mut desk = Desk::new(&["eq7", "tuner", "drive", "amp"])?;
+        desk.studio.rack.clear();
+        desk.studio.rack.guitar = true;
+        desk.studio.paste_target = Some(0);
+        let shown = desk.texts();
+        for name in ["Chromatic Tuner", "Bro Drive", "Bro Amp"] {
+            assert!(shown.iter().any(|t| t.0 == name), "{name}");
+        }
+        assert!(!shown.iter().any(|t| t.0 == spec("eq7").unwrap().name));
+        desk.free = false;
+        desk.click("Bro Amp");
+        assert!(desk.studio.rack.open.is_empty());
+        desk.free = true;
+        desk.click("Bro Amp");
+        assert!(desk.studio.rack_at(0, 3).is_some());
+        desk.studio.rack.open.clear();
+        desk.studio.paste_target = Some(1);
+        let shown = desk.texts();
+        assert!(shown.iter().any(|t| t.0 == "Drums"));
+        assert!(!shown.iter().any(|t| t.0 == "Bro Amp"));
+        desk.studio.rack.clear();
+        assert!(!desk.studio.rack.guitar);
         Ok(())
     }
     #[test]
