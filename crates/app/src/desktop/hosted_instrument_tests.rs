@@ -207,8 +207,10 @@ fn a_held_note_joins_once_then_releases_on_time() -> Result<()> {
         .map(|s| s.len())
         .max()
         .unwrap_or_default();
-    eprintln!("Serial handoff longest silence {silent} frames");
-    assert!(silent <= (brotools_hosting::LEAD + 2) * BLOCK);
+    // Individual zero crossings are expected. A muted block while the
+    // hosted pipeline fills would leave a hole in the held key.
+    eprintln!("Held-key handoff longest silence {silent} frames");
+    assert!(silent <= 2, "silent for {silent} frames");
     assert!(samples(&mut desk, 8).iter().all(|x| *x == 0.25));
     // A seek into a held key must chase it. Measure both edges of the
     // second note and the blank interval between these notes in samples.
