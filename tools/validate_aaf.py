@@ -519,7 +519,16 @@ def wide_fixture(root, linked, width, issue=None):
                 if issue == "inner_width" and i == 1:
                     order = order[:2]
                 event["MonoSourceSlotIDs"].value = order
-                if i == 0 and issue in ("inner_silence", "inner_cut", "inner_change", "inner_alias"):
+                if i == 0 and issue == "inner_gaps":
+                    seq = layer.segment
+                    for slots, cut in ((order, 2), (ids, 8)):
+                        seq.components.append(f.create.Filler("sound", 2))
+                        item = master.create_source_clip(slots[0], start=cut, length=2)
+                        item["MonoSourceSlotIDs"].value = slots
+                        seq.components.append(item)
+                    seq.components.append(f.create.Filler("sound", 2))
+                    seq.length = 10
+                elif i == 0 and issue in ("inner_silence", "inner_cut", "inner_change", "inner_alias"):
                     event.length = 6
                     layer.segment.components.append(event)
                     rest = f.create.Filler("sound", 4)
@@ -743,6 +752,29 @@ class RoundTrip(unittest.TestCase):
                 self.assertTrue(track["mute"])
                 self.assertEqual([(c["start"], c["offset"], c["frames"]) for c in track["clips"]],
                                  [(1, 68 - i, 2), (3, 68 + i, 1), (4, 65 + i, 2)])
+        # Entire groups can fall silent at once, including the end of the requested span.
+        for issue in ("inner_silence", "inner_gaps"):
+            with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = wide_fixture(root, False, 3, issue)
+                dest = root / "new"
+                result = convert(split, source, dest)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads((dest / "Import.json").read_bytes())
+                short = issue == "inner_silence"
+                self.assertEqual([e["start"] for e in report["split_mono_edits"]],
+                                 [1, 4] if short else [1, 3, 4])
+                doc = json.loads((dest / "Session.brotools").read_bytes())
+                doc["tracks"][0]["mute"] = False
+                project = dest / "solo.brotools"
+                project.write_text(json.dumps(doc))
+                out = root / "solo.wav"
+                result = run("render", project, out)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data = out.read_bytes()
+                samples = list(struct.iter_unpack("<ff", data[data.index(b"data") + 8:]))
+                expected = [0, 3, 3, 0, 1, 1, 0, 0] if short else [0, 3, 0, 1, 1, 1, 0, 0]
+                self.assertEqual(samples, [(v / 16, v / 16) for v in expected])
         # The same structure with two slots stays one stereo track without split consent.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -759,7 +791,7 @@ class RoundTrip(unittest.TestCase):
         for issue in ("duplicate", "zero", "conflict", "width", "shared", "stereo", "nine",
                       "file_ids", "file_slots", "nested_same", "nested_fraction", "nested_fragment",
                       "nested_map", "nested_group", "nested_gap", "inner_map", "inner_group", "inner_width",
-                      "inner_silence", "inner_change", "inner_alias", "inner_wide"):
+                      "inner_change", "inner_alias", "inner_wide"):
             with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 source = wide_fixture(root, True, 9 if issue == "nine" else 3, issue)
