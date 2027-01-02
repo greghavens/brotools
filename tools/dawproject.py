@@ -167,6 +167,8 @@ def write_devices(channel, inserts, ref, archive, remaining):
         for key, attr in [("vendor", "deviceVendor"), ("version", "pluginVersion")]:
             if key in kept:
                 info[attr] = kept[key]
+        require(all(all(ch.isprintable() for ch in value) for value in info.values()),
+                "invalid VST3 device text")
         device = ET.SubElement(devices, "Vst3Plugin", **info)
         ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
         raw = bytes.fromhex(kept["state"])
@@ -287,6 +289,8 @@ def read_devices(devices, archive, entries, remaining):
         for attr, field in [("deviceVendor", "vendor"), ("pluginVersion", "version")]:
             if attr in attrs:
                 kept[field] = attrs[attr]
+        require(all(all(ch.isprintable() for ch in kept[k]) for k in ("name", "vendor", "version")
+                    if k in kept), "invalid VST3 device text")
         inserts.append(dict(plugin="", foreign=kept, bypass=not boolean(active)))
     return inserts
 
