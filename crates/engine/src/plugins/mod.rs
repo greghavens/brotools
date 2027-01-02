@@ -784,24 +784,45 @@ impl Plan {
     }
 }
 impl crate::Track {
-    /// Only the front pair instantiates a terminal stereo reverb. A frozen
-    /// playback copy can have a placeholder where the validated Down Mixer
-    /// used to be when it was included in the freeze.
-    pub(super) fn wide_slots(&self) -> &[Insert] {
+    /// The first stereo-only processor immediately after Down Mixer marks
+    /// the boundary. Existing chains such as Down Mixer then EQ still run
+    /// on every pair, including during bypass.
+    pub(super) fn wide_slots(&self, rate: u32) -> &[Insert] {
         let all = &self.inserts[..];
-        if let [.., fold, verb] = all
-            && self.routing.auxiliary
-            && self.routing.master.is_none()
-            && (fold.plugin == "fold" || (self.routing.frozen && fold.spec().is_none()))
-            && verb.plugin == "verb"
-            && verb.key.is_none()
-            && verb.foreign.is_none()
-            && verb.outside.is_none()
-            && verb.hardware.is_none()
-        {
-            return &all[..all.len() - 1];
+        if let Some(prefix) = self.routing.frozen_wide {
+            return &all[..prefix.min(all.len())];
         }
-        all
+        if (self.routing.wide.is_none() && self.routing.led_by.is_none())
+            || !self.routing.auxiliary
+            || self.routing.master.is_some()
+            || !RATES.contains(&rate)
+        {
+            return all;
+        }
+        let Some(fold) = all.windows(2).position(|pair| {
+            let mix = &pair[0];
+            mix.plugin == "fold"
+                && mix.outside.is_none()
+                && mix.foreign.is_none()
+                && mix.hardware.is_none()
+                && pair[1].spec().is_some_and(|s| !s.plays_wide())
+        }) else {
+            return all;
+        };
+        let (wide, stereo) = all.split_at(fold + 1);
+        let effect = |insert: &Insert| {
+            insert.key.is_none()
+                && insert.foreign.is_none()
+                && insert.outside.is_none()
+                && insert.hardware.is_none()
+                && insert.spec().is_some_and(|s| {
+                    s.role == Role::Audio
+                        && !s.impulse
+                        && !matches!(s.id, "fold" | "signal")
+                        && insert.latency(s, rate) == 0
+                })
+        };
+        if stereo.iter().all(effect) { wide } else { all }
     }
 }
 /// Whether every insert supports the speaker pairs of a surround bus.
@@ -1067,7 +1088,9 @@ struct Slot {
 #[derive(Default)]
 pub(super) struct Rack {
     slots: Vec<Slot>,
-    /// A non-front speaker pair which ends before the final stereo slot.
+    /// Active slots before the front pair becomes an independent stereo rack.
+    pub(super) wide_count: Option<usize>,
+    /// A non-front speaker pair which ends before the stereo effects.
     pub(super) fold_into_front: Option<[Frame; 2]>,
 }
 impl Rack {
@@ -1357,7 +1380,8 @@ impl Rack {
     /// The strip has so many more pairs of channels beside it, and is this one of them.
     /// Call ahead of playback.
     pub fn link(&mut self, others: usize, own: usize) {
-        for slot in &mut self.slots {
+        let wide = self.wide_count.unwrap_or(self.slots.len());
+        for slot in &mut self.slots[..wide] {
             slot.process.seat(own);
             // A key is the same for all of them.
             slot.linked =
@@ -1368,8 +1392,8 @@ impl Rack {
             }
         }
     }
-    /// The racks of all pairs of a wide bus, which have the same plug-ins, one plug-in
-    /// after the other.
+    /// Process the shared prefix one insert at a time across every pair.
+    /// Any stereo effects remaining on the front pair receive one folded mix.
     pub fn run_group(
         racks: &mut [Self],
         group: &[usize],
@@ -1378,24 +1402,9 @@ impl Rack {
         (keys, own): (&[[Frame; TILE]], &[[Frame; TILE]]),
         from: (u64, Option<&[u64]>),
     ) {
-        let slots = racks[group[0]].slots.len();
-        for n in 0..slots {
-            if n + 1 == slots {
-                // Active Down Mixer has already cleared these pairs. During
-                // bypass and its fade the remaining dry signal takes the same
-                // path as a route to a stereo Aux, ahead of the reverb.
-                for &i in &group[1..] {
-                    if let Some(matrix) = racks[i].fold_into_front
-                        && let Ok([front, pair]) = buffers.get_disjoint_mut([group[0], i])
-                    {
-                        for (output, input) in front[..count].iter_mut().zip(pair) {
-                            let [l, r] = crate::pan::place(std::mem::take(input), matrix);
-                            output[0] += l;
-                            output[1] += r;
-                        }
-                    }
-                }
-            }
+        let front = group[0];
+        let wide = racks[front].wide_count.unwrap_or(racks[front].slots.len());
+        for n in 0..wide {
             let linked = racks[group[0]].slots[n].linked;
             if linked {
                 for (to, i) in spare.iter_mut().zip(group) {
@@ -1419,6 +1428,24 @@ impl Rack {
                         rest.map(|r| (r, &mut tile)),
                     );
                 }
+            }
+        }
+        if wide < racks[front].slots.len() {
+            // Active Down Mixer cleared the other pairs. During bypass and
+            // its fade, mix the remaining dry signal as a stereo Aux would.
+            for &i in &group[1..] {
+                if let Some(matrix) = racks[i].fold_into_front
+                    && let Ok([left_right, pair]) = buffers.get_disjoint_mut([front, i])
+                {
+                    for (output, input) in left_right[..count].iter_mut().zip(pair) {
+                        let [l, r] = crate::pan::place(std::mem::take(input), matrix);
+                        output[0] += l;
+                        output[1] += r;
+                    }
+                }
+            }
+            for slot in &mut racks[front].slots[wide..] {
+                slot.run(&mut buffers[front][..count], keys, own, from, None);
             }
         }
     }
