@@ -60,10 +60,29 @@ fn repeated_listed_offsets_are_absolute_and_diagnostics_name_the_event() -> Resu
         "Region Name",
         "Sample Rate",
         "# Of Audio Tracks",
+        "State",
     ]
     .iter()
     .enumerate()
     {
+        // The same title can identify a recording in the source list,
+        // where the timeline has to resolve its trim by name.
+        let listing = format!(
+            "SAMPLE RATE:\t48000\nCLIP NAME\tSOURCE FILE\tSOURCE OFFSET (SAMPLES)\n\
+             {title}\tAudio.wav\t2\nTRACK NAME:\tOriginal\t\n\
+             CLIP NAME\tSTART TIME\tDURATION\n{title}\t0\t2\n{title}\t2\t1\n"
+        );
+        fs::write(&info, &listing)?;
+        let target = dir.path().join(format!("Sources-{index}"));
+        let path = convert(&info, dir.path(), &target)?;
+        let doc = Session::load(&path)?;
+        assert_eq!(doc.tracks.len(), 1, "{title}");
+        assert_eq!(doc.tracks[0].name, "Original");
+        assert_eq!(doc.tracks[0].clips.len(), 2);
+        for clip in &doc.tracks[0].clips {
+            assert_eq!(clip.props.name.as_deref(), Some(*title));
+            assert_eq!(clip.offset, 2);
+        }
         let text = format!(
             "SAMPLE RATE:\t48000\nTRACK NAME:\tOriginal\n\
              CLIP NAME\tSOURCE FILE\tSTART TIME\tDURATION\tSOURCE OFFSET (SAMPLES)\n\
