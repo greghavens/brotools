@@ -74,7 +74,7 @@ def export(src, dest):
     require(len(data) <= 8 << 20, "session description too large")
     doc = json.loads(data, object_pairs_hook=fields)
     require(isinstance(doc, dict) and doc.keys() == {"version", "sample_rate", "tracks"}
-            and doc["version"] == 1, "expected a plain version 1 audio session")
+            and type(doc["version"]) is int and doc["version"] == 1, "expected a plain version 1 audio session")
     rate = doc["sample_rate"]
     require(type(rate) is int and 8000 <= rate <= 192000, "unsupported session rate")
     require(isinstance(doc["tracks"], list) and 0 < len(doc["tracks"]) <= MAX_TRACKS,
@@ -82,13 +82,14 @@ def export(src, dest):
     tracks = []
     for track in doc["tracks"]:
         require(isinstance(track, dict) and track.keys() == {"name", "gain", "balance", "mute", "clips"}
+                and all(type(track[k]) in (int, float) for k in ("gain", "balance"))
                 and track["gain"] == 1 and track["balance"] == 0 and track["mute"] is False,
                 "only plain unity-gain tracks are supported")
         events = []
         require(isinstance(track["clips"], list) and track["clips"], "expected nonempty tracks")
         for clip in track["clips"]:
             require(isinstance(clip, dict) and not clip.keys() - {"media", "start", "offset",
-                    "frames", "gain", "sha256", "muted"} and clip["gain"] == 1
+                    "frames", "gain", "sha256", "muted"} and type(clip["gain"]) in (float, int) and clip["gain"] == 1
                     and clip.get("muted", False) is False, "unsupported clip fields")
             require(all(type(clip[k]) is int and 0 <= clip[k] <= 1 << 53
                         for k in ("start", "offset", "frames")) and clip["frames"] > 0,
