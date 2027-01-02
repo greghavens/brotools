@@ -1077,7 +1077,7 @@ fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Resul
             },
             |_, _, _| {},
         );
-        for frame in out.chunks_exact(4) {
+        for frame in out.as_chunks::<4>().0 {
             let expected = desk.music[(start + heard) % desk.music.len()];
             assert!(
                 (frame[0] - expected[0] * 0.5).abs() < 1e-6
