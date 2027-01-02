@@ -1026,88 +1026,107 @@ impl Rendered {
         drop(pending);
         assert!(!file.exists());
 
-        let mut inactive = grouped.clone();
-        inactive.new_playlists(&[2].into(), None, false)?;
-        let lists = inactive.playlists(2);
-        let hidden = lists
-            .iter()
-            .find(|l| !inactive.tracks[l.lane].clips.is_empty())
-            .unwrap()
-            .lane;
-        let other = lists
-            .iter()
-            .find(|l| l.lane != 2 && l.lane != hidden)
-            .unwrap()
-            .lane;
-        assert!(inactive.tracks[2].clips.is_empty());
-        let waiting = prepare(inactive.clone());
-        assert_eq!(waiting.changes.len(), 2);
-        assert_eq!(waiting.groups.len(), 1);
-        assert_eq!(waiting.files.len(), 1);
-        let path = waiting.files[0].to_path_buf();
-        let mut switched = inactive.clone();
-        switched.choose_playlist(2, other)?;
-        assert_ne!(
-            switched.tracks[2].props.playlist,
-            inactive.tracks[2].props.playlist
-        );
-        assert_eq!(switched.tracks[hidden], inactive.tracks[hidden]);
-        let prior = switched.clone();
-        assert!(waiting.stage(&mut switched, &inside).is_err());
-        assert_eq!(prior, switched);
-        for kind in 0..4 {
-            let mut stale = inactive.clone();
-            match kind {
-                0 => stale.choose_playlist(2, hidden)?,
-                1 => stale.tracks[hidden].clips[1].props.lock.edit = true,
-                2 => {
-                    let added = stale.tracks[hidden].clips[1].clone();
-                    stale.tracks[0].clips.push(added);
+        for (mut inactive, count) in [(grouped.clone(), 2), (nested, 3)] {
+            inactive.new_playlists(&[2].into(), None, false)?;
+            let lists = inactive.playlists(2);
+            let hidden = lists
+                .iter()
+                .find(|l| !inactive.tracks[l.lane].clips.is_empty())
+                .unwrap()
+                .lane;
+            let other = lists
+                .iter()
+                .find(|l| l.lane != 2 && l.lane != hidden)
+                .unwrap()
+                .lane;
+            assert!(inactive.tracks[2].clips.is_empty());
+            let waiting = prepare(inactive.clone());
+            assert_eq!(waiting.changes.len(), count);
+            assert_eq!(waiting.groups.len(), 1);
+            assert_eq!(waiting.files.len(), 1);
+            let path = waiting.files[0].to_path_buf();
+            let mut switched = inactive.clone();
+            switched.choose_playlist(2, other)?;
+            assert_ne!(
+                switched.tracks[2].props.playlist,
+                inactive.tracks[2].props.playlist
+            );
+            assert_eq!(switched.tracks[hidden], inactive.tracks[hidden]);
+            let prior = switched.clone();
+            assert!(waiting.stage(&mut switched, &inside).is_err());
+            assert_eq!(prior, switched);
+            for kind in 0..6 {
+                let mut stale = inactive.clone();
+                match kind {
+                    0 => stale.choose_playlist(2, hidden)?,
+                    1 => stale.tracks[hidden].clips[1].props.lock.edit = true,
+                    2 => {
+                        let added = stale.tracks[hidden].clips[1].clone();
+                        stale.tracks[0].clips.push(added);
+                    }
+                    3 => {
+                        let mut inner = stale.tracks[hidden].clips[1].clone();
+                        let group = inner.props.groups.pop().unwrap();
+                        inner.props.groups = vec![group];
+                        stale.tracks[other].clips.push(inner);
+                    }
+                    4 => {
+                        let member = &mut stale.tracks[hidden].clips[1];
+                        member.props.groups.last_mut().unwrap().frames -= 1;
+                    }
+                    _ => {
+                        let mut old = stale.tracks[hidden].clips[1].clone();
+                        old.props.ungrouped = vec![old.props.groups.pop().unwrap()];
+                        old.props.groups.clear();
+                        old.props.warp = None;
+                        stale.loose.push(old);
+                    }
                 }
-                _ => {
-                    let mut old = stale.tracks[hidden].clips[0].clone();
-                    old.props.ungrouped = std::mem::take(&mut old.props.groups);
-                    old.props.warp = None;
-                    stale.loose.push(old);
+                let prior = stale.clone();
+                assert!(waiting.stage(&mut stale, &inside).is_err());
+                assert_eq!(prior, stale);
+                if kind != 0 {
+                    let skipped = prepare(stale);
+                    assert!(
+                        skipped.issue.is_none()
+                            && skipped.changes.is_empty()
+                            && skipped.files.is_empty()
+                    );
                 }
             }
-            let prior = stale.clone();
-            assert!(waiting.stage(&mut stale, &inside).is_err());
-            assert_eq!(prior, stale);
-            if kind != 0 {
-                let skipped = prepare(stale);
-                assert!(
-                    skipped.issue.is_none()
-                        && skipped.changes.is_empty()
-                        && skipped.files.is_empty()
+            let original = inactive.tracks[hidden].clone();
+            assert!(waiting.stage(&mut inactive, &inside)?);
+            assert_eq!(original.take, inactive.tracks[hidden].take);
+            assert_eq!(
+                original.props.playlist,
+                inactive.tracks[hidden].props.playlist
+            );
+            assert!(inactive.tracks[2].clips.is_empty());
+            inactive.choose_playlist(2, hidden)?;
+            assert_eq!(inactive.whole_clips(&key)?.len(), count);
+            for (i, c) in inactive.tracks[2].clips.iter().enumerate() {
+                let old = &original.clips[i];
+                assert_ne!(c.media, old.media);
+                assert_eq!(c.media, inactive.tracks[2].clips[0].media);
+                assert_eq!(c.props.groups, old.props.groups);
+                assert_eq!(
+                    (c.start, c.frames, c.offset),
+                    (old.start, old.frames, old.offset)
+                );
+                assert_eq!(c.props.warp.as_ref().unwrap().media, fresh.media);
+            }
+            if count == 3 {
+                inactive.ungroup_clips(&key, false)?;
+                inactive.ungroup_clips(&key, false)?;
+                assert_eq!(
+                    inactive.whole_clips(&[(2, 1)].into())?,
+                    [(2, 1), (2, 2)].into()
                 );
             }
+            inactive.audition(project, &mut MediaPool::default())?;
+            drop(waiting);
+            assert!(!path.exists());
         }
-        let original = inactive.tracks[hidden].clone();
-        assert!(waiting.stage(&mut inactive, &inside)?);
-        assert_eq!(original.take, inactive.tracks[hidden].take);
-        assert_eq!(
-            original.props.playlist,
-            inactive.tracks[hidden].props.playlist
-        );
-        assert!(inactive.tracks[2].clips.is_empty());
-        inactive.choose_playlist(2, hidden)?;
-        assert_eq!(inactive.whole_clips(&key)?.len(), 2);
-        for (i, c) in inactive.tracks[2].clips.iter().enumerate() {
-            let old = &original.clips[i];
-            assert_ne!(c.media, old.media);
-            assert_eq!(c.media, inactive.tracks[2].clips[0].media);
-            assert_eq!(c.props.groups, old.props.groups);
-            assert_eq!(
-                (c.start, c.frames, c.offset),
-                (old.start, old.frames, old.offset)
-            );
-            assert_eq!(c.props.warp.as_ref().unwrap().media, fresh.media);
-        }
-        inactive.audition(project, &mut MediaPool::default())?;
-        drop(waiting);
-        assert!(!path.exists());
-
         let mut missing = grouped;
         missing.tracks[2].clips[1].props.warp = None;
         missing.loose.clone_from(&before.loose);
