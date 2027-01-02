@@ -1,5 +1,6 @@
 //! Prints a plug-in into new files. Sources are only ever read, and the work
 //! happens on a copy of the session away from the audio callback.
+mod time;
 use super::*;
 use automation::Curve;
 use clips::Layers;
@@ -10,6 +11,7 @@ use std::{
     ops::Range,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
+pub use time::TimeFit;
 
 /// Longest handle, in seconds.
 pub const MAX_HANDLE: f64 = 60.;
@@ -36,6 +38,7 @@ pub enum Command {
     RemoveDc,
     Invert,
     Duplicate,
+    Time(TimeFit),
     Gain {
         tenths: i16,
     },
@@ -94,6 +97,7 @@ impl Command {
             Self::Reverse => "Reverse",
             Self::Invert => "Invert",
             Self::Duplicate => "Duplicate",
+            Self::Time(_) => "Time Compression and Expansion",
             Self::Gain { .. } => "Gain",
             Self::Normalize { .. } => "Normalize",
             Self::RemoveDc => "DC Offset Removal",
@@ -112,6 +116,7 @@ impl Command {
             Self::Invert => audio
                 .iter_mut()
                 .for_each(|frame| *frame = frame.map(|x| -x)),
+            Self::Time(_) => unreachable!("duration edits replace the audio buffer"),
             Self::Duplicate => {}
             Self::Gain { tenths } | Self::Normalize { tenths, .. } => {
                 let target = 10f64.powf(f64::from(tenths) / 200.);
@@ -375,6 +380,9 @@ impl AudioSuite {
             return Err("Save the session first. New files go beside it.".into());
         }
         let folder = parent(project).canonicalize()?;
+        if let Pass::Offline(Command::Time(fit)) = self.pass {
+            fit.check(doc, target)?;
+        }
         let doc = prepared(doc, target)?;
         super::render::whole(None, || {
             self.render_into(&folder, &doc, project, pool, target, progress)
@@ -1253,6 +1261,13 @@ impl<'a> Work<'a> {
                     });
                     new.props.groups = shared(&new, pieces, n)?;
                 }
+                if let Pass::Offline(Command::Time(fit)) = self.job.pass {
+                    if pieces.len() == 1 {
+                        fit.place(&mut new, clip, range.end - range.start);
+                    } else {
+                        new.frames = fit.frames;
+                    }
+                }
                 attach(&mut new, file, self.project)?;
                 made.push(new);
             } else {
@@ -1304,7 +1319,11 @@ impl<'a> Work<'a> {
         }
         if let Pass::Offline(command) = self.job.pass {
             if self.measuring.is_none() {
-                command.apply(&mut audio, self.linked);
+                if let Command::Time(fit) = command {
+                    audio = fit.process(audio, self.doc.sample_rate, share.progress)?;
+                } else {
+                    command.apply(&mut audio, self.linked);
+                }
             }
             share.at(1.)?;
             return Ok(audio);

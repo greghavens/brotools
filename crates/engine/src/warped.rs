@@ -54,6 +54,8 @@ struct Cuts {
     parts: Vec<Arc<Part>>,
     /// How far a grain may be put off. None where the pitch follows the speed.
     off: Option<i64>,
+    /// Offline renders can follow a single channel when the sides cancel.
+    guide: Option<usize>,
 }
 /// Plays it faster or slower, without what is too high for this speed.
 struct Speed {
@@ -115,6 +117,12 @@ fn fetch(side: &Media, from: i64, count: usize) -> Result<Vec<Frame>> {
 impl Cuts {
     /// The sum of all sides.
     fn mono(&self, from: i64, count: usize) -> Result<Vec<f32>> {
+        if let Some(channel) = self.guide {
+            return Ok(fetch(&self.sides[0], from, count)?
+                .iter()
+                .map(|s| s[channel])
+                .collect());
+        }
         let sides = self.sides.iter().map(|side| fetch(side, from, count));
         let sides = sides.collect::<Result<Vec<_>>>()?;
         let sum = |n: usize| sides.iter().map(|s| s[n][0] + s[n][1]).sum::<f32>();
@@ -298,6 +306,7 @@ impl Sounds {
                 sides,
                 map,
                 off,
+                guide: None,
             },
             speed,
             envelope: formants
@@ -305,6 +314,37 @@ impl Sounds {
                 .map(|target| formants::Envelope::new(rate, cents, target)),
             length,
         }
+    }
+    /// A single selection with a private grain plan. Never reuse the
+    /// part cache of a clip whose overlap or search range may differ.
+    pub fn offline(
+        audio: Vec<Frame>,
+        length: usize,
+        pitch: (Elastic, i32, Option<i32>),
+        rate: u32,
+        hop: usize,
+        reach: i64,
+    ) -> Self {
+        let map = Map(vec![(0, 0), (audio.len() as i64, length as i64)]);
+        let mut sum = 0.;
+        let mut side = [0.; 2];
+        for &[l, r] in &audio {
+            sum += f64::from(l + r).abs();
+            side[0] += f64::from(l).abs();
+            side[1] += f64::from(r).abs();
+        }
+        let guide = (sum < (side[0] + side[1]) * 0.1).then(|| usize::from(side[1] > side[0]));
+        let media = Media::held(Arc::new(audio));
+        let mut out = Self::new(vec![media], &map, length, pitch, rate, &mut Parts::new());
+        if out.cuts.off.is_some() {
+            out.cuts.guide = guide;
+            out.cuts.off = Some(reach);
+            for part in &mut out.cuts.parts {
+                let part = Arc::get_mut(part).expect("one private stretch interval");
+                part.count = (part.long.max(1) as usize).div_ceil(hop.max(8)) as i64;
+            }
+        }
+        out
     }
     /// So much of one of them.
     pub fn read(&self, own: usize, range: Range<usize>) -> Result<Vec<Frame>> {
