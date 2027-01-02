@@ -97,7 +97,7 @@ fn live_update(c: &Clip, changes: &Updates<'_>) -> Option<Clip> {
     let mut audible = own.clone();
     let complete = cuts == own;
     for cut in &mut cuts {
-        let Some(update) = changes.get(cut.media) else {
+        let Some(update) = changes.get(&cut.media) else {
             continue;
         };
         let Update { old, new, id } = (*update)?;
@@ -147,6 +147,9 @@ fn live_update(c: &Clip, changes: &Updates<'_>) -> Option<Clip> {
 }
 
 fn follow_live(doc: &mut Session, changes: &Updates<'_>) {
+    if changes.is_empty() {
+        return;
+    }
     let mut pairs = BTreeMap::new();
     for (t, track) in doc.tracks.iter_mut().enumerate() {
         if track.frozen.is_some() {
@@ -161,8 +164,8 @@ fn follow_live(doc: &mut Session, changes: &Updates<'_>) {
                 let pair = pairs
                     .entry((take.group, take.lane, i))
                     .or_insert([None, None]);
-                if let Some(slot) = pair.get_mut(usize::from(take.side).wrapping_sub(1)) {
-                    *slot = Some((t, next));
+                if matches!(take.side, 1 | 2) {
+                    pair[usize::from(take.side - 1)] = Some((t, next));
                 }
             } else {
                 *clip = next;
