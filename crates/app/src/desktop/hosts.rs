@@ -798,7 +798,7 @@ impl Studio {
                 && doc.tracks[wait.track]
                     .inserts
                     .first()
-                    .filter(|i| !i.bypass && i.key.is_none())
+                    .filter(|i| !i.bypass && i.key.is_none() && Self::otherwise_native(doc, i))
                     .and_then(|i| i.foreign.as_ref())
                     .is_some_and(|f| f.instance == wait.instance && f.instrument)
         });
@@ -819,9 +819,16 @@ impl Studio {
             .is_some_and(|h| h.accepts_notes())
         {
             "the instrument did not open with MIDI input"
-        } else if self.prepare_again() {
-            return true;
         } else {
+            // The same native player is still in charge. Only its
+            // successor owns this helper, so it may fill the pipeline
+            // under the old voice and crossfade at aligned sample times.
+            let prior = std::mem::replace(&mut self.rack.editing_chain, true);
+            let joined = self.prepare_again();
+            self.rack.editing_chain = prior;
+            if joined {
+                return true;
+            }
             "the instrument could not join playback"
         };
         self.leave_off("Stopped");
