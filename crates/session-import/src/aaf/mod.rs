@@ -1,4 +1,4 @@
-//! AAF audio assembly for one audio composition at a common sample edit rate.
+//! AAF audio assembly for one audio composition with one common media sample rate.
 mod media;
 mod storage;
 
@@ -102,6 +102,26 @@ impl Channels {
     }
 }
 
+struct Source<'a> {
+    info: &'a Object,
+    offset: u64,
+    frames: u64,
+    rate: u32,
+    channels: Channels,
+}
+
+// Slot::rate guarantees positive integral rates. No rounding of edit boundaries.
+fn units(position: u64, from: u32, to: u32) -> Result<u64> {
+    let scaled = u128::from(position) * u128::from(to);
+    let divisor = u128::from(from);
+    if !scaled.is_multiple_of(divisor) {
+        return Err(
+            format!("mixed AAF edit rates: {position} at {from} is fractional at {to}").into(),
+        );
+    }
+    u64::try_from(scaled / divisor).map_err(|_| "AAF position overflow".into())
+}
+
 #[derive(Default)]
 struct Catalog {
     mobs: BTreeMap<Id, Mob>,
@@ -159,7 +179,7 @@ impl Catalog {
 
     // Master edits address the intermediate slot. File essence starts at zero,
     // regardless of the physical tape history further up the source chain.
-    fn resolve(&self, clip: &Object, hz: u32, frames: u64) -> Result<(&Object, u64, Channels)> {
+    fn resolve(&self, clip: &Object, mut hz: u32, mut frames: u64) -> Result<Source<'_>> {
         let mut channels = Channels::Whole;
         let mut reference = clip;
         let mut offset = 0u64;
@@ -193,9 +213,12 @@ impl Catalog {
             }
             let mob = self.mobs.get(&id).ok_or("missing AAF source mob")?;
             let slot = &mob.slots[*mob.indices.get(&index).ok_or("missing AAF source slot")?];
-            if slot.rate()? != hz {
-                return Err("AAF rate conversion required".into());
-            }
+            // AAF Object Specification 1.1, SourceClip. StartTime and Length
+            // use the owning slot's edit units, including on each master hop.
+            let next_rate = slot.rate()?;
+            offset = units(offset, hz, next_rate)?;
+            frames = units(frames, hz, next_rate)?;
+            hz = next_rate;
             let available = slot.segment.frames(0x0202)?;
             if offset.checked_add(frames).is_none_or(|end| end > available) {
                 return Err("AAF clip exceeds source slot".into());
@@ -212,7 +235,13 @@ impl Catalog {
                     {
                         return Err("unsupported AAF file source or channel mapping".into());
                     }
-                    return Ok((&mob.info, offset, channels));
+                    return Ok(Source {
+                        info: &mob.info,
+                        offset,
+                        frames,
+                        rate: hz,
+                        channels,
+                    });
                 }
                 0x36 => reference = &slot.segment,
                 _ => return Err("unsupported nested AAF reference".into()),
@@ -240,7 +269,8 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
     let mut resolved = BTreeMap::new();
     let mut tracks = vec![];
     let mut rate = None;
-    let mut end = 0;
+    // Leading tracks may contain only fillers and tell us no media rate.
+    let mut ends = vec![];
     for slot in composition.slots {
         let mut name = slot.info.name(0x4802)?;
         if name.trim().is_empty() {
@@ -257,9 +287,6 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
             .transpose()?;
         let mut has_mono = false;
         let hz = slot.rate()?;
-        if *rate.get_or_insert(hz) != hz {
-            return Err("mixed AAF edit rates".into());
-        }
         let mut track = Track {
             props: Default::default(),
             frozen: None,
@@ -293,12 +320,24 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                 return Err("non-audio component in AAF audio sequence".into());
             }
             if part.kind != 0x09 {
-                let (src, offset, channels) = catalog.resolve(&part, hz, frames)?;
+                let Source {
+                    info: src,
+                    offset,
+                    frames,
+                    rate: media_rate,
+                    channels,
+                } = catalog.resolve(&part, hz, frames)?;
+                if *rate.get_or_insert(media_rate) != media_rate {
+                    return Err(
+                        "mixed AAF media sample rates require conversion before import".into(),
+                    );
+                }
                 let id = src.id(0x4401)?;
                 let index = match resolved.get(&id) {
                     Some(&index) => index,
                     None => {
-                        let index = files.extract(&mut file, src, catalog.streams.get(&id), hz)?;
+                        let index =
+                            files.extract(&mut file, src, catalog.streams.get(&id), media_rate)?;
                         resolved.insert(id, index);
                         index
                     }
@@ -314,7 +353,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                     sha256: None,
                     media: asset.path.clone(),
                     right: None,
-                    start,
+                    start: units(start, hz, media_rate)?,
                     offset,
                     frames,
                     gain: 1.,
@@ -340,11 +379,16 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
             let detail = physical.map_or_else(String::new, |n| format!(" (physical track {n})"));
             warnings.push(format!("{}{} contains mono audio centered in both outputs. Check split stereo pairs and pan before mixing.",track.name,detail));
         }
-        end = end.max(start);
+        ends.push((start, hz));
         tracks.push(track);
     }
     if resolved.is_empty() {
         return Err("no playable AAF audio events".into());
+    }
+    let sample_rate = rate.ok_or("no audio rate")?;
+    let mut end = 0;
+    for (length, hz) in ends {
+        end = end.max(units(length, hz, sample_rate)?);
     }
     let mut session = Session {
         grouping: Default::default(),
@@ -359,7 +403,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
         loose: vec![],
         video: None,
         version: 1,
-        sample_rate: rate.ok_or("no audio rate")?,
+        sample_rate,
         locations: vec![],
         minimum_frames: Some(end),
         tracks,
