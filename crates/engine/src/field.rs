@@ -103,6 +103,7 @@ struct Channel {
 
 /// Candidates have compatible timing. Only the user can confirm a performance.
 pub struct FieldMatches {
+    original: Option<Box<Clip>>,
     guide: Clip,
     tags: Tags,
     project: PathBuf,
@@ -127,6 +128,90 @@ fn timing(path: &Path, rate: u32) -> Result<Option<(u64, u64, u16)>> {
 }
 
 impl Clip {
+    /// Search by the original time of only the selected part of the guide.
+    pub fn field_matches_in(
+        &self,
+        range: std::ops::Range<u64>,
+        project: &Path,
+        rate: u32,
+        folder: &Path,
+        watch: &Watch,
+    ) -> Result<FieldMatches> {
+        let piece = self.field_segment(range)?;
+        let mut found = piece.field_matches(project, rate, folder, watch)?;
+        if piece.frames != self.frames {
+            found.original = Some(Box::new(self.clone()));
+        }
+        Ok(found)
+    }
+    /// Use only the intersection with the edit selection for timestamp and
+    /// media coverage. Keep the guide itself for the later identity check.
+    fn field_segment(&self, range: std::ops::Range<u64>) -> Result<Clip> {
+        let mut part = takes::portion(self, range)?.ok_or("select a portion of the guide")?;
+        if part.frames == self.frames {
+            return Ok(part);
+        }
+        if !part.props.ungrouped.is_empty() {
+            return Err("Clear regroup history before a partial field edit".into());
+        }
+        let from = part.offset;
+        let to = from
+            .checked_add(part.frames)
+            .ok_or("guide offset overflow")?;
+        let inside = from..to;
+        part.props.sync = part.props.sync.filter(|n| inside.contains(n));
+        part.props.events.retain(|n| inside.contains(n));
+        for line in part
+            .props
+            .bypassed
+            .iter_mut()
+            .map(|b| &mut b.line)
+            .chain([&mut part.props.line])
+        {
+            if line.is_empty() {
+                continue;
+            }
+            let point = |frame: u64| {
+                let before = line.partition_point(|p| p.frame <= frame);
+                GainPoint {
+                    frame,
+                    gain: automation::Curve::new(line, frame).sample(),
+                    step: before > 0 && line[before - 1].step,
+                }
+            };
+            let mut visible = vec![point(from)];
+            visible.extend(
+                line.iter()
+                    .copied()
+                    .filter(|p| p.frame > from && p.frame < to - 1),
+            );
+            if to - from > 1 {
+                visible.push(point(to - 1));
+            }
+            *line = visible.into();
+        }
+        if let Some(mut f) = part.fades {
+            let rising = f.first.checked_add(f.fade_in).ok_or("invalid fade-in")?;
+            let falling = f.end.checked_sub(f.fade_out).ok_or("invalid fade-out")?;
+            if from >= rising {
+                f.fade_in = 0;
+            }
+            if to <= falling {
+                f.fade_out = 0;
+            }
+            // Keep each audible ramp complete even if a selection cuts it.
+            // The normal channel check refuses a source without those handles.
+            if f.fade_in == 0 {
+                f.first = from.min(falling);
+            }
+            if f.fade_out == 0 {
+                f.end = to.max(rising);
+            }
+            part.fades = (f.fade_in > 0 || f.fade_out > 0).then_some(f);
+        }
+        Ok(part)
+    }
+
     /// Search one directory without following links or using the clip's timeline placement.
     pub fn field_matches(
         &self,
@@ -213,6 +298,7 @@ impl Clip {
         }
         channels.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(FieldMatches {
+            original: None,
             guide: self.clone(),
             tags: Tags::load(&guide, self.props.channel),
             project: project.to_owned(),
@@ -286,11 +372,26 @@ impl FieldMatches {
         index: usize,
         watch: &Watch,
     ) -> Result<()> {
+        let parts = self.replacement(doc, project, at, index, watch)?;
+        doc.tracks[at.0].clips.splice(at.1..=at.1, parts);
+        Ok(())
+    }
+    /// Prepare a replacement on a worker thread. The caller must verify that
+    /// the same guide and range are still selected before committing.
+    pub fn replacement(
+        &self,
+        doc: &Session,
+        project: &Path,
+        at: (usize, usize),
+        index: usize,
+        watch: &Watch,
+    ) -> Result<Vec<Clip>> {
+        let original = self.original.as_deref().unwrap_or(&self.guide);
         let channel = self
             .channels
             .get(index)
             .ok_or("choose a matching channel")?;
-        if self.project != project || self.rate != doc.sample_rate || doc.clip(at)? != &self.guide {
+        if self.project != project || self.rate != doc.sample_rate || doc.clip(at)? != original {
             return Err("the guide changed. Search again".into());
         }
         if doc.whole_clips(&[at].into())?.len() != 1 {
@@ -345,7 +446,18 @@ impl FieldMatches {
         next.sha256 = Some(channel.digest.clone());
         next.offset = channel.offset;
         next.props.channel = channel.side;
-        doc.tracks[at.0].clips[at.1] = next;
-        Ok(())
+        watch.go_on()?;
+        if self.original.is_none() {
+            return Ok(vec![next]);
+        }
+        let mut parts = Vec::with_capacity(3);
+        parts.extend(takes::portion(original, 0..next.start)?);
+        let end = next
+            .start
+            .checked_add(next.frames)
+            .ok_or("field edit end overflow")?;
+        parts.push(next);
+        parts.extend(takes::portion(original, end..u64::MAX)?);
+        Ok(parts)
     }
 }

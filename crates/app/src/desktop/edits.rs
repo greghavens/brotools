@@ -303,7 +303,7 @@ impl Area {
         all.any(Clip::holds_notes)
     }
     /// Clips with any part in the range.
-    fn touched(&self, doc: &Session) -> Clips {
+    pub(super) fn touched(&self, doc: &Session) -> Clips {
         let mut clips = Clips::new();
         for &t in &self.tracks {
             let rows = doc.tracks[t].clips.iter().enumerate();
