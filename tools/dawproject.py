@@ -15,7 +15,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
-INSTANCE_PREFIX = "brotools-vst3-"
+INSTANCE_PREFIX = {"Vst3Plugin": "brotools-vst3-", "ClapPlugin": "brotools-clap-"}
 MAX_TRACKS = 512
 MAX_TOTAL = 64 << 30
 
@@ -271,6 +271,30 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defa
         write_project(dest, tracks, rate, doc["tracks"], formats)
 
 
+def project_instances(root, *, allow_native):
+    """Project references are strings. The native host shares one number space across formats."""
+    ids, numbers, instances = set(), set(), {}
+    for element in root.iter():
+        identifier = element.get("id")
+        if identifier is None:
+            continue
+        require(identifier not in ids, "duplicate project ID")
+        ids.add(identifier)
+        if not identifier.startswith(tuple(INSTANCE_PREFIX.values())):
+            continue
+        prefix = INSTANCE_PREFIX.get(element.tag)
+        require(prefix and identifier.startswith(prefix), "native instance ID on the wrong device type")
+        require(allow_native, "confirm your own unmodified export with --native-ids")
+        digits = identifier[len(prefix):]
+        require(re.fullmatch(r"[1-9][0-9]{0,19}", digits) and int(digits) < 1 << 64,
+                "invalid native device instance ID")
+        number = int(digits)
+        require(number not in numbers, "duplicate native instance number")
+        numbers.add(number)
+        instances[identifier] = number
+    return instances
+
+
 def write_devices(channel, inserts, ref, archive, remaining, notes, formats):
     require(isinstance(inserts, list) and 1 <= len(inserts) <= 10, "expected one to ten devices")
     devices = ET.SubElement(channel, "Devices")
@@ -283,12 +307,12 @@ def write_devices(channel, inserts, ref, archive, remaining, notes, formats):
         require(isinstance(kept, dict) and kept.get("format") in formats,
                 "allow each trusted device format with --vst3 or --clap-defaults")
         clap = kept["format"] == "clap"
-        fields = kept.keys() - {"vendor", "version", "instrument"}
+        fields = kept.keys() - {"vendor", "version", "instrument", "instance"}
         if clap:
             require(fields == {"format", "id", "name"},
-                    "CLAP defaults cannot transfer state, parameter values, automation or instance numbers")
+                    "CLAP defaults cannot transfer state, parameter values or automation")
         else:
-            require(fields - {"instance"} == {"format", "id", "name", "state"},
+            require(fields == {"format", "id", "name", "state"},
                     "expected only VST3 identity and embedded state")
         require(kept.get("instrument", False) is instrument
                 and all(isinstance(v, str) for k, v in kept.items() if k not in ("instrument", "instance"))
@@ -299,16 +323,17 @@ def write_devices(channel, inserts, ref, archive, remaining, notes, formats):
             identity = uuid.UUID(kept["id"])
             require(kept["id"] == identity.hex.upper(), "expected a native VST3 class ID")
         info = dict(deviceRole="instrument" if instrument else "audioFX", deviceID=str(identity), deviceName=kept["name"])
+        tag = "ClapPlugin" if clap else "Vst3Plugin"
         if "instance" in kept:
             number = kept["instance"]
-            require(type(number) is int and 0 < number < 1 << 64, "invalid VST3 instance")
-            info["id"] = INSTANCE_PREFIX + str(number)
+            require(type(number) is int and 0 < number < 1 << 64, "invalid device instance")
+            info["id"] = INSTANCE_PREFIX[tag] + str(number)
         for key, attr in [("vendor", "deviceVendor"), ("version", "pluginVersion")]:
             if key in kept:
                 info[attr] = kept[key]
         require(all(all(ch.isprintable() for ch in value) for value in info.values()),
                 "invalid device text")
-        device = ET.SubElement(devices, "ClapPlugin" if clap else "Vst3Plugin", **info)
+        device = ET.SubElement(devices, tag, **info)
         ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
         if clap:
             continue
@@ -427,7 +452,7 @@ def vst_state(payload, class_id):
     return (b"VST3" + struct.pack("<I", component) + payload[48:table]).hex()
 
 
-def read_devices(devices, archive, entries, remaining, native, restore_ids, formats, notes):
+def read_devices(devices, archive, entries, remaining, instances, formats, notes):
     node(devices, "Devices")
     require(1 <= len(devices) <= 10, "expected one to ten devices")
     inserts = []
@@ -443,9 +468,8 @@ def read_devices(devices, archive, entries, remaining, native, restore_ids, form
         require(attrs["deviceRole"] == role and name.strip()
                 and attrs.get("loaded", "true") == "true", "expected a leading instrument on note tracks and effects elsewhere")
         if clap:
-            require(len(device) == 1 and device[0].tag == "Enabled"
-                    and not attrs.get("id", "").startswith(INSTANCE_PREFIX),
-                    "CLAP defaults require only Enabled, without presets, parameters or native instance numbers")
+            require(len(device) == 1 and device[0].tag == "Enabled",
+                    "CLAP defaults require only Enabled, without presets or parameters")
             enabled, = device
             kept = dict(format="clap", id=clap_id(attrs["deviceID"]), name=name)
         else:
@@ -468,13 +492,8 @@ def read_devices(devices, archive, entries, remaining, native, restore_ids, form
         if instrument:
             kept["instrument"] = True
         identifier = attrs.get("id", "")
-        if native and identifier.startswith(INSTANCE_PREFIX):
-            require(restore_ids, "confirm your own unmodified export with --native-ids")
-            digits = identifier[len(INSTANCE_PREFIX):]
-            require(1 <= len(digits) <= 20 and digits.isascii() and digits.isdecimal()
-                    and digits[0] != "0" and int(digits) < 1 << 64,
-                    "invalid native VST3 instance ID")
-            kept["instance"] = int(digits)
+        if identifier in instances:
+            kept["instance"] = instances[identifier]
         for attr, field in [("deviceVendor", "vendor"), ("pluginVersion", "version")]:
             if attr in attrs:
                 kept[field] = attrs[attr]
@@ -628,8 +647,7 @@ def write_project(dest, timeline, expected=None, sources=None, formats=()):
                     item = ET.SubElement(clip, "Audio", duration=str(frames / rate),
                                          channels=str(channels), sampleRate=str(rate))
                     ET.SubElement(item, "File", path=entry)
-            ids = [node.get("id") for node in root.iter() if "id" in node.attrib]
-            require(len(ids) == len(set(ids)), "duplicate project or VST3 instance ID")
+            project_instances(root, allow_native=True)
             xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
             require(len(xml) <= 2 << 20, "project description too large")
             archive.writestr("project.xml", xml)
@@ -969,8 +987,9 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
         require(node(root, "Project", "version")["version"] == "1.0", "expected version 1.0")
         application, structure, arrangement = root
         app = node(application, "Application", "name version")
-        require(not native_ids or (vst3 and timeline and app["name"] == "Bro Tools"),
-                "native instance IDs require --vst3 and your own Bro Tools export")
+        formats = device_formats(vst3, clap_defaults)
+        require(not native_ids or (formats and timeline and app["name"] == "Bro Tools"),
+                "native instance IDs require --vst3 or --clap-defaults and your own Bro Tools export")
         require(app["name"].strip() and app["version"].strip(), "missing application details")
         require(not len(application), "unexpected application data")
         node(structure, "Structure")
@@ -978,8 +997,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
         lanes, = arrangement
         require(node(lanes, "Lanes", "id timeUnit")["timeUnit"] == "seconds",
                 "only seconds-based timelines are supported")
-        ids = [item.get("id") for item in root.iter() if "id" in item.attrib]
-        require(len(ids) == len(set(ids)), "ambiguous project references")
+        instances = project_instances(root, allow_native=native_ids)
         names, refs, rates = set(), set(), set()
         require(0 < len(structure) == len(lanes) <= MAX_TRACKS, "expected one lane per track")
         with tempfile.TemporaryDirectory(dir=dest.parent) as work:
@@ -1037,9 +1055,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
             if timeline:
                 project = Path(work) / "Session.brotools"
                 doc = dict(version=1, sample_rate=next(iter(rates), 48000), tracks=tracks)
-                formats = device_formats(vst3, clap_defaults)
-                devices = (archive, entries, [3 << 20], app["name"] == "Bro Tools",
-                           native_ids, formats) if formats else None
+                devices = (archive, entries, [3 << 20], instances, formats) if formats else None
                 for item, track, lane in zip(tracks, structure, lanes):
                     if len(track):
                         item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan or bool(join_panners), split_balance or print_balance))
@@ -1074,7 +1090,7 @@ if __name__ == "__main__":
     timeline.add_argument("--vst3", action="store_true",
                           help="restore embedded VST3 effects and instruments from trusted projects only")
     timeline.add_argument("--native-ids", action="store_true",
-                          help="restore instance numbers only from your own unmodified VST3 export")
+                          help="restore instance numbers only from your own unmodified CLAP or VST3 export")
     timeline.add_argument("--split-balance", action="store_true",
                           help="convert stereo Pan curves into separate left and right gain lanes")
     timeline.add_argument("--print-balance", action="store_true",
