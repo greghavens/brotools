@@ -634,6 +634,55 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
         assert!((out[1] - (input[2] + input[11] * 10f32.powf(-0.3))).abs() < 1e-5);
         assert!(out[2..].iter().all(|x| *x == 0.));
     }
+    // A real stereo aux fed by the wide strip should receive exactly the
+    // same L/R samples at the same frames, with no second mix of the bed.
+    let mut routed = doc.clone();
+    routed.tracks[3].routing.output = Some("Stereo".into());
+    let mut aux = Track::auxiliary("Stereo".into());
+    aux.pan = Some(Pan {
+        left: -1.,
+        right: Some(1.),
+        center: -3.,
+    });
+    routed.tracks.push(aux);
+    let play = |session: &Session| -> Result<Vec<[f32; 2]>> {
+        let mut player = session.prepare(&project)?;
+        player.play();
+        let mut audio = vec![[0.; 2]; 4800];
+        player.render(&mut audio);
+        Ok(audio)
+    };
+    let front = mixed
+        .chunks_exact(12)
+        .map(|x| [x[0], x[1]])
+        .collect::<Vec<_>>();
+    let dry = play(&routed)?;
+    assert!(dry == front);
+    // Bro Verb needs stereo. Compare the live feed with a separate
+    // reference made from just the front pair of the interleaved file.
+    let reference = dir.path().join("Front.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut wav = hound::WavWriter::create(&reference, spec)?;
+    for sample in front.into_iter().flatten() {
+        wav.write_sample(sample)?;
+    }
+    wav.finalize()?;
+    let mut plain = Session::stems(&project, &[reference])?;
+    let verb = plugins::Insert::new("verb");
+    plain.tracks[0].inserts.push(verb.clone());
+    routed.tracks[4].inserts.push(verb);
+    let wet = play(&routed)?;
+    assert!(wet != dry && wet == play(&plain)?);
+    routed.tracks[3].inserts[0].bypass = true;
+    let bypass = play(&routed)?;
+    routed.tracks[3].inserts.clear();
+    assert!(bypass != wet && bypass == play(&routed)?);
+
     doc.tracks[3].inserts[0]
         .params
         .insert("output".into(), -12.);
