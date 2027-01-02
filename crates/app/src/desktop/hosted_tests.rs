@@ -1154,8 +1154,17 @@ fn moving_trim_follows_its_own_slot_beside_a_fixed_processor() -> Result<()> {
     verify_hosted_pair(&[2, 1], 1, true, Peer::FixedAfter("balance"))?;
     verify_hosted_pair(&[1, 2], 1, false, Peer::FixedBeforeSeek("balance"))
 }
+#[test]
+fn moving_trim_and_balance_share_one_compensated_peer_clock() -> Result<()> {
+    verify_hosted_pair(&[2, 1], 0, true, Peer::PanAfterRide)?;
+    verify_hosted_pair(&[1, 2], 0, true, Peer::PanBeforeRide)?;
+    verify_hosted_pair(&[1, 2], 1, false, Peer::PanBeforeRideSeek)
+}
 #[derive(PartialEq)]
 enum Peer {
+    PanAfterRide,
+    PanBeforeRide,
+    PanBeforeRideSeek,
     FixedBefore(&'static str),
     FixedAfter(&'static str),
     FixedBeforeSeek(&'static str),
@@ -1183,15 +1192,19 @@ fn verify_hosted_pair(
         Peer::FixedAfter(id) => Some((id, false)),
         _ => None,
     };
-    let ridden_index = usize::from(matches!(companion, Some((_, true))));
-    let panning = matches!(peer, Peer::Pan | Peer::PanLast | Peer::PanFirstSeek);
+    let pan_before_ride = matches!(peer, Peer::PanBeforeRide | Peer::PanBeforeRideSeek);
+    let together = pan_before_ride || peer == Peer::PanAfterRide;
+    let ridden_index = usize::from(pan_before_ride || matches!(companion, Some((_, true))));
+    let panning = together || matches!(peer, Peer::Pan | Peer::PanLast | Peer::PanFirstSeek);
     let peer_trim = !matches!(peer, Peer::Plain | Peer::BalanceOnly | Peer::Pan);
     // Use exact stereo multipliers independent of either effect.
     let balance = match peer {
-        Peer::BalanceFirst | Peer::BalanceSeek | Peer::PanFirstSeek => {
-            Some((-0.625, [1., 0.375], true))
-        }
-        Peer::BalanceOnly | Peer::BalanceLast | Peer::Pan | Peer::PanLast => {
+        Peer::BalanceFirst
+        | Peer::BalanceSeek
+        | Peer::PanFirstSeek
+        | Peer::PanBeforeRide
+        | Peer::PanBeforeRideSeek => Some((-0.625, [1., 0.375], true)),
+        Peer::BalanceOnly | Peer::BalanceLast | Peer::Pan | Peer::PanLast | Peer::PanAfterRide => {
             Some((0.375, [0.625, 1.], false))
         }
         _ => None,
@@ -1199,9 +1212,14 @@ fn verify_hosted_pair(
     const SEEK: usize = 25_889;
     let seeking = matches!(
         peer,
-        Peer::Seeking | Peer::BalanceSeek | Peer::PanFirstSeek | Peer::FixedBeforeSeek(_)
+        Peer::Seeking
+            | Peer::BalanceSeek
+            | Peer::PanFirstSeek
+            | Peer::FixedBeforeSeek(_)
+            | Peer::PanBeforeRideSeek
     );
-    let switches = companion.is_some() || matches!(peer, Peer::Switches | Peer::Seeking);
+    let switches =
+        together || companion.is_some() || matches!(peer, Peer::Switches | Peer::Seeking);
     let moving = peer == Peer::Moving || switches;
     const SHIFT: usize = 317;
     let count = counts[target];
@@ -1311,7 +1329,7 @@ fn verify_hosted_pair(
         if switches {
             // The drained prefix contains only half-level hosted clients.
             let tail = &reference.tracks[1 - target].inserts;
-            assert_eq!(tail.len(), 1 + usize::from(companion.is_some()));
+            assert_eq!(tail.len(), 1 + usize::from(companion.is_some() || together));
             if let Some((id, _)) = companion {
                 let fixed = &tail[1 - ridden_index];
                 assert_eq!(fixed.plugin, id);
@@ -1323,6 +1341,16 @@ fn verify_hosted_pair(
             for id in ["gain", "invert", "mute"] {
                 assert!(!ride.moves[id].is_empty());
             }
+        }
+        if together {
+            // Keep only the continuous Trim signal. Calculate Position and
+            // the other track separately, without the engine's pan code.
+            reference.tracks[target].gain = 0.;
+            let tail = &mut reference.tracks[1 - target].inserts;
+            let balance = tail.remove(1 - ridden_index);
+            assert_eq!(balance.plugin, "balance");
+            assert!(!balance.moves["position"].is_empty());
+            assert_eq!(tail[0].plugin, "trim");
         }
         let mut player = reference.prepare(&desk.studio.path)?;
         let mut frames = vec![[0.; 2]; RATE as usize * 5];
@@ -1423,6 +1451,9 @@ fn verify_hosted_pair(
                         })
                     }
                     "stateful" => *native = Insert::new("verb"),
+                    "stale" if together && slot.plugin == "trim" => {
+                        native.params.insert("range".into(), 1.);
+                    }
                     "stale" => native.params.clear(),
                     _ => t.props.automation.mode = brotools_engine::AutomationMode::Write,
                 }
@@ -1436,6 +1467,20 @@ fn verify_hosted_pair(
             desk.studio.doc = Some(original.clone());
         }
         assert!(desk.studio.hosted_edit(&append).is_some());
+        if together {
+            // Equal values in a new allocation are not the prepared lane.
+            for slot in counts[other]..original.tracks[other].inserts.len() {
+                let mut altered = append.clone();
+                let line = altered.tracks[other].inserts[slot]
+                    .moves
+                    .values_mut()
+                    .next()
+                    .unwrap();
+                *line = line.to_vec().into();
+                assert_eq!(altered, append);
+                assert!(desk.studio.hosted_edit(&altered).is_none());
+            }
+        }
     }
     if let Some((id, _)) = companion {
         let other = 1 - target;
@@ -1674,24 +1719,34 @@ fn verify_hosted_pair(
                 };
                 let expected = desk.music[at % desk.music.len()];
                 let second = desk.music[(at - SHIFT) % desk.music.len()];
+                let scale = |i: usize| {
+                    if panning {
+                        // Position rises from -0.75 to 0.75 over 251
+                        // frames, then holds until the next jump.
+                        let x = (at % 502).min(251) as f32;
+                        let pos = -0.75 + 1.5 * x / 251.;
+                        [1. - pos.max(0.), 1. + pos.min(0.)][i]
+                    } else {
+                        balance.map_or(1., |(_, factors, _)| factors[i])
+                    }
+                };
                 let reference = match &uninterrupted {
+                    Some(frames) if together => [0, 1].map(|i| {
+                        let dry = if target == 0 {
+                            expected[i] * gain
+                        } else {
+                            second[i] * second_gain
+                        };
+                        dry + frames[at][i] * scale(i)
+                    }),
                     Some(frames) => frames[at],
                     None => [0, 1].map(|i| {
-                        let scale = if panning {
-                            // Position rises from -0.75 to 0.75 over 251
-                            // frames, then holds until the next jump.
-                            let x = (at % 502).min(251) as f32;
-                            let pos = -0.75 + 1.5 * x / 251.;
-                            [1. - pos.max(0.), 1. + pos.min(0.)][i]
-                        } else {
-                            balance.map_or(1., |(_, factors, _)| factors[i])
-                        };
                         let a = expected[i] * gain;
                         let b = second[i] * second_gain;
                         if target == 0 {
-                            a + b * scale
+                            a + b * scale(i)
                         } else {
-                            a * scale + b
+                            a * scale(i) + b
                         }
                     }),
                 };
