@@ -112,7 +112,7 @@ pub use render::{Cancelled, Depth, NewFile, Noted, Watch, base as file_base, dis
 pub use resample::{Converted, Quality, Resampler, convert_file, convert_tracks, frames_at};
 pub use speak::{MOST_OUTLETS, Outlet, Program, Spoken, What};
 mod routing;
-pub use routing::{Routing, Send};
+pub use routing::{Routing, Send, latency as insert_latency};
 mod restore;
 pub use restore::Performed;
 mod safe;
