@@ -107,7 +107,13 @@ impl Studio {
             let mut session = before.clone();
             for (track, next) in pair {
                 let old = &mut session.tracks[track].clips[c];
-                edits::may_change(old, &next, false)?;
+                // The engine validates every member, rejects loops and
+                // rebases both group histories before either side changes.
+                if old.props.groups.is_empty() {
+                    edits::may_change(old, &next, false)?;
+                } else if old.props.lock.edit || old.props.lock.time {
+                    return Err("unlock both sides of the group member".into());
+                }
                 *old = next;
             }
             self.refresh(session, self.path.clone(), self.pool.clone())?;
@@ -156,7 +162,8 @@ impl Studio {
             ui.heading("Match Alternates");
             if dialog.linked{ui.label("Both linked sides will be replaced with equal-length takes.");}
             if let Some(name)=&dialog.member{
-                ui.label(format!("Replace only {name}. Group members require equal-length takes."));
+                let subject=if dialog.linked {"the linked pair containing"}else{"only"};
+                ui.label(format!("Replace {subject} {name}. Group members require equal-length takes."));
             }
             if let Some(saved) =
                 preferences::preset_files(ui, "Match Alternates", || rules, &mut self.status)
@@ -307,5 +314,31 @@ fn choose_a_matching_take_and_undo() -> Result<()> {
     assert_eq!(s.history.done(), steps + 1);
     s.run(Action::Undo(false))?;
     assert_eq!(s.doc, before);
+    let length = linked.tracks[0].clips[0].frames;
+    linked.group_clips(&[0].into(), 0..length, Some("Outer"))?;
+    linked.group_clips(&[1].into(), 0..length, Some("Scene"))?;
+    s.refresh(linked, s.path.clone(), s.pool.clone())?;
+    let grouped = s.doc.clone().unwrap();
+    s.pick_clip(1, 0);
+    let dialog = s.list_alternates(s.preferences.match_rules)?;
+    assert!(dialog.linked && dialog.member.is_some());
+    assert_eq!(dialog.rows.len(), 1);
+    let steps = s.history.done();
+    s.choose_alternate(&dialog, 0)?;
+    let now = s.doc.as_ref().unwrap();
+    for t in [0, 1] {
+        assert_eq!(
+            now.tracks[t].clips[0].props.name,
+            grouped.tracks[t].clips[1].props.name
+        );
+        assert_eq!(
+            now.tracks[t].clips[0].props.groups,
+            grouped.tracks[t].clips[0].props.groups
+        );
+        assert_eq!(now.tracks[t].clips[1], grouped.tracks[t].clips[1]);
+    }
+    assert_eq!(s.history.done(), steps + 1);
+    s.run(Action::Undo(false))?;
+    assert_eq!(s.doc, Some(grouped));
     Ok(())
 }
