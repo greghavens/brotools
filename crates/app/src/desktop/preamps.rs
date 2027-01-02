@@ -1,13 +1,97 @@
-//! Operator-initiated MOTU AVB control. No settings are loaded from sessions.
+//! Explicit MOTU AVB control and an isolated MIDI message preview.
+#[path = "preamp_cc.rs"]
+mod cc;
+
 use brotools_surface::motu::{Change, Input, Settings};
+use cc::Control;
 use eframe::egui;
 use std::{
     net::{IpAddr, SocketAddr},
     thread::JoinHandle,
 };
 
+struct Preview {
+    channel: u8,
+    input: u8,
+    control: Control,
+    value: u8,
+}
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            channel: 1,
+            input: 1,
+            control: Control::Source,
+            value: 0,
+        }
+    }
+}
+impl Preview {
+    fn show(&mut self, ui: &mut egui::Ui) {
+        ui.strong("PRE emulation · offline MIDI preview");
+        ui.label("No device connection. No messages are sent or received.");
+        let previous = (self.channel, self.input, self.control);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut self.channel)
+                    .range(1..=16)
+                    .prefix("MIDI channel "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.input)
+                    .range(1..=8)
+                    .prefix("Preamp input "),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (control, label) in [
+                (Control::Source, "Source"),
+                (Control::Pad, "Pad"),
+                (Control::Phantom, "48 V"),
+                (Control::Phase, "Invert phase"),
+                (Control::HighPass, "High-pass"),
+                (Control::Gain, "Gain"),
+            ] {
+                ui.selectable_value(&mut self.control, control, label);
+            }
+        });
+        if previous != (self.channel, self.input, self.control) {
+            self.value = 0;
+        }
+        ui.horizontal(|ui| match self.control {
+            Control::Source => {
+                for (value, label) in [(0, "Mic"), (1, "Line"), (2, "Instrument")] {
+                    ui.selectable_value(&mut self.value, value, label);
+                }
+            }
+            Control::Gain => {
+                ui.add(egui::Slider::new(&mut self.value, 0..=23).text("Gain code"));
+            }
+            _ => {
+                ui.selectable_value(&mut self.value, 0, "Off");
+                ui.selectable_value(&mut self.value, 1, "On");
+            }
+        });
+        if let Some([status, controller, data]) =
+            cc::message(self.channel, self.input, self.control, self.value)
+        {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Hex");
+                ui.monospace(format!("{status:02X} {controller:02X} {data:02X}"));
+                ui.label(format!("CC {controller} · Value {data}"));
+            });
+            if controller == 121 {
+                ui.label("Instruments may interpret CC 121 as Reset All Controllers.");
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Preamps {
+    offline: bool,
+    preview: Preview,
     address: String,
     bank: u16,
     channel: u16,
@@ -42,7 +126,7 @@ impl Preamps {
         self.confirm = None;
     }
     fn start(&mut self, change: Option<Change>) {
-        if self.pending.is_some() {
+        if self.offline || self.pending.is_some() {
             return;
         }
         if let Some(control) = change {
@@ -85,6 +169,22 @@ impl Preamps {
     }
     pub(super) fn show(&mut self, ui: &mut egui::Ui) {
         self.poll();
+        let previous = self.offline;
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.offline, false, "MOTU AVB");
+                ui.selectable_value(&mut self.offline, true, "MIDI preview");
+            });
+        });
+        if previous != self.offline {
+            self.forget();
+            self.preview = Preview::default();
+        }
+        ui.separator();
+        if self.offline {
+            self.preview.show(ui);
+            return;
+        }
         ui.strong("MOTU AVB · experimental");
         ui.label("Enter the interface IP address on your trusted local network. Bank and channel start at zero.");
         if self.busy() {
@@ -184,6 +284,69 @@ impl Preamps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_is_isolated_from_live_controls() {
+        let mut panel = Preamps {
+            confirm: Some(true),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut time = 0.;
+        let mut frame = |panel: &mut Preamps, events| {
+            time += 0.1;
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(560.);
+                        panel.show(ui);
+                    });
+                },
+            )
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let pos = frame(&mut panel, vec![])["MIDI preview"];
+        frame(&mut panel, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                &mut panel,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+        assert!(panel.offline && panel.confirm.is_none());
+        panel.preview = Preview {
+            channel: 16,
+            input: 8,
+            control: Control::Gain,
+            value: 23,
+        };
+        let labels = frame(&mut panel, vec![]);
+        assert!(labels.contains_key("BF 79 17"));
+        assert!(labels.contains_key("CC 121 · Value 23"));
+        assert!(!labels.contains_key("Read input"));
+        panel.start(None);
+        panel.start(Some(Change::Phantom(true)));
+        assert!(!panel.busy() && panel.message.is_empty() && panel.current.is_none());
+    }
+
     #[test]
     fn a_change_of_target_or_cancel_revokes_power_confirmation() {
         let mut ui = Preamps {
