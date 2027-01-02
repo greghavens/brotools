@@ -954,15 +954,19 @@ impl Studio {
         new.media.clone_from(&old.media);
         let backup = replace_file(&source, &original, &replacement, ".wav")?;
         before.tracks[t].clips[c].media = backup.strip_prefix(&root).unwrap_or(&backup).to_owned();
-        self.doc = Some(before.clone());
+        let previous = self.doc.replace(before.clone());
         self.suites.last_print = None;
         let placed = (|| -> Result<()> {
             pool.read(&source, u64::MAX, &|| false)?;
             self.refresh(next, self.path.clone(), pool)
         })();
         if let Err(e) = placed {
+            if replace_file(&source, &replacement, &original, ".wav").is_ok() {
+                self.doc = previous;
+                return Err(format!("Placement failed ({e}). Restored the original file.").into());
+            }
             return Err(format!(
-                "Replaced file, but placement failed ({e}). Original audio at {}",
+                "Placement and rollback failed ({e}). Original audio at {}",
                 backup.display()
             )
             .into());
@@ -1566,7 +1570,7 @@ impl Studio {
                 own.job.reverse = !own.job.reverse;
             }
         }
-        let can = own.has_whole();
+        let can = own.has_whole() && !own.overwrite;
         let look = Key::new("WHOLE FILE", "Enable Whole File Processing");
         let look = look.lit(own.whole && can, PICKED).enabled(can);
         if word(ui, at(o, 8., 264., 17., 70.), look).clicked() {
@@ -1574,7 +1578,7 @@ impl Studio {
         }
         let place = at(o, 8., 337., 17., 46.);
         well(ui, place);
-        let on = own.has_handles() && !(own.whole && can);
+        let on = !own.overwrite && own.has_handles() && !(own.whole && can);
         let field = egui::DragValue::new(&mut own.handle)
             .range(0.0..=MAX_HANDLE)
             .speed(0.02)
